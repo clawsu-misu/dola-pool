@@ -536,7 +536,7 @@ dola 生成的每条视频，在 dola 服务器上本来就有**两个版本**�
 
 **① 从 dola 返回的数据里直接找（不依赖任何第三方）**
 
-- **浏览器路径**（Google 登录添加的账号）：出片后先调用 dola 自己的播放接口（`fallback_api`），把参数改成 `logo_type=unwatermarked`、`codec_type=8`，拿到无水印的 H.264 高码率版本（约 3 Mbps）。这一步失败时，再读取返回数据里 `video_model.video_list.*.main_url` 字段（base64 编码，解码后就是 `lr=unwatermarked` 链接），取码率最高的一个。代码在 `video_worker_ui.py` 的 `fetch_higher_bitrate_url()` 和 `video_worker.py` 的 `extract_unwatermarked_url()`。
+- **浏览器路径**（Google 登录添加的账号）：出片后先调用 dola 自己的播放接口（`fallback_api`），把参数改成 `logo_type=unwatermarked`、`codec_type=8`，拿到无水印的 H.264 高码率版本（约 3 Mbps）。这一步失败时，再读取返回数据里 `video_model.video_list.*.main_url` 字段（base64 编码，解码后就是 `lr=unwatermarked` 链接），取码率最高的一个。代码在 `dola_pool/automation/video_worker_ui.py` 的 `fetch_higher_bitrate_url()` 和 `dola_pool/automation/video_worker.py` 的 `extract_unwatermarked_url()`。
 - **纯 API 路径**（Cookie 导入的账号）：在 dola 返回的播放信息里查找带 `unwatermarked` 参数的链接。代码在 `protocol/dola_pure_api.py` 的 `find_direct_nowatermark_urls()`。
 
 **② 第三方去水印解析接口（纯 API 路径，默认关闭）**

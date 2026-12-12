@@ -14,7 +14,7 @@ import time
 import pytest
 
 import config
-import proxy_store
+from dola_pool.network import proxy_store
 
 
 IPDEEP_BODY = (
@@ -305,7 +305,7 @@ def test_node_marked_dead_when_egress_unhealthy(tmp_path, monkeypatch):
     import sys
     import types as _types
 
-    v = _types.ModuleType("video_worker_ui")
+    v = _types.ModuleType("dola_pool.automation.video_worker_ui")
     for exc in ("AccountLimitedError", "CreditInsufficientError",
                 "LoginExpiredError", "RiskControlError", "SendFailedError"):
         setattr(v, exc, type(exc, (Exception,), {}))
@@ -318,9 +318,9 @@ def test_node_marked_dead_when_egress_unhealthy(tmp_path, monkeypatch):
 
     v.generate_video = _g
     v.resume_video = _r
-    sys.modules["video_worker_ui"] = v
+    sys.modules["dola_pool.automation.video_worker_ui"] = v
 
-    import browser_pool
+    from dola_pool.scheduling import browser_pool
     pid = _mk_extract()["id"]
     _stub_extract(monkeypatch)
     accounts_dir = tmp_path / "accounts" / "acc1"
