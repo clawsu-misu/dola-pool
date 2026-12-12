@@ -1,17 +1,17 @@
 """Apple 官方授权登录：独立资料目录、账号代理、面板输入双重验证码。"""
 import asyncio
 import re
-import shutil
-import tempfile
 import time
-import uuid
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from dola_pool.network import proxy_store
 from dola_pool.network.account_transport import http_proxy
-from dola_pool.automation.browser import LAUNCH_ARGS, _kwargs_from_url, _save_cloak_cookies, _dola_cookie
+from .login.interaction import LoginControl, LoginTimeout
+from .login.platforms import DOLA
+from .login.runtime import account_profile, login_window
+from dola_pool.automation.browser import _kwargs_from_url, _save_cloak_cookies, _dola_cookie
 
+AppleLoginControl = LoginControl  # 保留原有导入路径
 APPLE_HOSTS = {"appleid.apple.com", "account.apple.com", "idmsa.apple.com"}
 CONTINUE_RE = re.compile(r"^(?:继续|繼續|続ける|続行|Continue|同意|Agree|允许|Allow)$", re.I)
 LOGIN_RE = re.compile(r"^(?:登录|登入|ログイン|Log in|Sign in)$", re.I)
@@ -23,43 +23,6 @@ LOGIN_SECONDS = 600
 
 class AppleLoginError(RuntimeError):
     """可以展示的固定错误说明，不带浏览器异常和授权 URL。"""
-
-
-class AppleLoginControl:
-    """验证码只在内存队列里传递，不进入 JOBS、日志或凭据库。"""
-
-    def __init__(self, update):
-        self.update = update
-        self.challenge_id = ""
-        self.kind = ""
-        self.actions = asyncio.Queue(maxsize=1)
-
-    def clear(self):
-        self.challenge_id = self.kind = ""
-        while not self.actions.empty():
-            self.actions.get_nowait()
-        self.update(challenge=None)
-
-    def submit(self, challenge_id: str, code: str = ""):
-        if not self.challenge_id or challenge_id != self.challenge_id or self.actions.full():
-            raise ValueError("登录页面已变化，请刷新登录进度后重试")
-        code = code.strip()
-        if self.kind == "code" and not re.fullmatch(r"[0-9]{6}", code):
-            raise ValueError("请输入 Apple 的六位验证码")
-        self.actions.put_nowait(code if self.kind == "code" else "continue")
-
-    async def ask(self, kind: str, stage: str, remaining: float):
-        self.clear()
-        self.kind = kind
-        self.challenge_id = uuid.uuid4().hex
-        self.update(stage=stage, challenge={"id": self.challenge_id, "kind": kind,
-                                          "expires_at": time.time() + remaining})
-        try:
-            return await asyncio.wait_for(self.actions.get(), timeout=remaining)
-        except TimeoutError:
-            raise AppleLoginError("Apple 登录等待超时，请重新添加") from None
-        finally:
-            self.clear()
 
 
 def apple_host(url: str) -> bool:
@@ -119,12 +82,12 @@ async def _fill_code(form, code: str):
             raise
 
 
-async def complete_apple_login(context, email: str, password: str, control: AppleLoginControl):
+async def complete_apple_login(context, email: str, password: str, control: LoginControl):
     deadline = time.monotonic() + LOGIN_SECONDS
     submitted_user = submitted_password = False
     while time.monotonic() < deadline:
         cookies = await context.cookies("https://www.dola.com")
-        if any(c.get("name") == "sessionid" and c.get("value") for c in cookies):
+        if DOLA.signed_in(cookies):
             return
         form = await apple_form(context)
         if form is None:
@@ -174,33 +137,22 @@ async def complete_apple_login(context, email: str, password: str, control: Appl
                 await enabled[0].click(timeout=5000)
                 await asyncio.sleep(3)
         await asyncio.sleep(1)
-    raise AppleLoginError("10 分钟内未完成 Apple 授权，请重试；需要验证码时请在面板输入")
+    raise LoginTimeout("10 分钟内未完成 Apple 授权，请重试；需要验证码时请在面板输入")
 
 
-async def apple_login_flow(account: str, email: str, password: str, control: AppleLoginControl):
+async def apple_login_flow(account: str, email: str, password: str, control: LoginControl):
     """成功后才把隐藏的临时资料目录交给号池；失败、取消都关闭并清理本次目录。"""
-    from patchright.async_api import async_playwright
-
     if not proxy_store.get_account_proxy(account):
         raise AppleLoginError("Apple 登录需要先选择一个已启用的账号代理")
     proxy = http_proxy(account)
     if not proxy:
         raise AppleLoginError("账号代理不可用，Apple 登录已停止")
-    root = Path("accounts")
-    root.mkdir(exist_ok=True)
-    target = root / account
-    if target.exists():
-        raise AppleLoginError("账号资料目录已存在，请使用新的账号名")
-    staging = Path(tempfile.mkdtemp(prefix=f".apple-{account}-", dir=root))
     try:
-        async with async_playwright() as playwright:
-            context = await playwright.chromium.launch_persistent_context(
-                str(staging), headless=False, args=LAUNCH_ARGS,
-                locale="ja-JP", timezone_id="Asia/Tokyo", proxy=_kwargs_from_url(proxy))
-            try:
+        with account_profile(account) as staging:
+            async with login_window(DOLA, _kwargs_from_url(proxy), profile=staging) as context:
                 control.update(stage="正在打开 Dola 的 Apple 登录入口")
                 page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto("https://www.dola.com/chat", timeout=60000, wait_until="domcontentloaded")
+                await page.goto(DOLA.chat_url, timeout=60000, wait_until="domcontentloaded")
                 entry = page.get_by_test_id("login_third_apple")
                 try:
                     await entry.wait_for(state="visible", timeout=15000)
@@ -213,16 +165,11 @@ async def apple_login_flow(account: str, email: str, password: str, control: App
                 password = ""
                 _save_cloak_cookies(staging / SESSION_FILE,
                                    [c for c in await context.cookies() if _dola_cookie(c)])
-            finally:
-                await context.close()
-        staging.rename(target)
-    except asyncio.CancelledError:
+    except (AppleLoginError, LoginTimeout):
         raise
-    except AppleLoginError:
-        raise
+    except FileExistsError:
+        raise AppleLoginError("账号资料目录已存在，请使用新的账号名") from None
     except Exception:
         raise AppleLoginError("Apple 登录页面或代理连接失败，请检查线路后重试") from None
     finally:
         control.clear()
-        if staging.exists():
-            shutil.rmtree(staging)

@@ -369,7 +369,7 @@ select:disabled{cursor:not-allowed;opacity:.6}
 .combo-list{position:fixed;z-index:120;overflow-y:auto;padding:4px;background:var(--surface);border:1px solid var(--border);
   border-radius:8px;box-shadow:var(--float);overscroll-behavior:contain}
 .combo-list[hidden]{display:none}
-#appleContinue[hidden],#appleCancel[hidden]{display:none}
+#loginContinue[hidden],#loginCancel[hidden]{display:none}
 .combo-opt{padding:7px 10px;border-radius:5px;font-size:13.5px;color:var(--text);cursor:pointer;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .combo-opt.active{background:var(--hover)}
@@ -1035,7 +1035,7 @@ let autoRefresh=true, curTab='dash', timer=null;
 function q(s){return document.querySelector(s);}
 let dialogEpoch=0;
 function show(id){document.getElementById(id).style.display='flex';}
-function hide(id){if(id==='dlg'){dialogEpoch++;stopAppleProgress();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#appleCode'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
+function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#loginCode'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 /** 用户 / 上游数据（账号名、代理名、备注、dola 原话…）：转义并标 translate="no"，面板多语言不会把它当文案改写 */
 function noTr(s){return '<span translate="no">'+esc(s)+'</span>';}
@@ -2656,6 +2656,7 @@ function loadAccounts(){
   accountLoad=Promise.all([api('/api/admin/accounts'),api('/api/admin/jobs')]).then(([a,j])=>{
     // 30 秒要两个号各出 15 秒，测试生成只用一个号，不提供
     if(Array.isArray(a.v20_durations)&&a.v20_durations.length)TEST_GEN_DURATIONS['seedance-2.0-fast']=a.v20_durations.filter(d=>d!==30);
+    if(a.login_platforms)loginPlatforms=a.login_platforms;
     accountSnapshot={a,j};renderAccounts();
   }).finally(()=>{accountLoad=null;});
   return accountLoad;
@@ -2761,12 +2762,10 @@ function pendingAddRows(jobs,inPool){
       const state=j.status==='running'
         ?`<span class="badge b-blue">加号中 ${secs}s</span><div class="tiny">${esc(j.stage||'')}</div>`
         :`<span class="badge b-red" title="${esc(j.error)}">加号失败</span><div class="tiny">${esc((j.error||'').slice(0,80))}</div>`;
-      const src=j.source==='cookie'?'<span class="badge b-orange">Cookie 载入</span>'
-        :j.source==='apple'?'<span class="badge b-green">Apple 登录</span>'
-        :j.source==='login'?'<span class="badge b-green">账号登录</span>':'<span class="tiny">—</span>';
-      const ops=j.status==='running'?(j.source==='apple'?`<button class="btn btn-p" onclick="openAppleProgress('${esc(n)}')">${j.challenge?'处理登录验证':'查看登录进度'}</button>`:'<span class="tiny">完成后自动出现在列表</span>')
-        :'<div class="video-wrap">'+(j.source==='login'?`<button class="btn" onclick="retryAddJob('${esc(n)}')">重试</button>`:'')
-          +(j.source==='apple'?`<button class="btn" onclick="retryAppleLogin('${esc(n)}')">重新登录</button>`:'')
+      const src=`<span class="badge b-green">${esc(j.label||'账号登录')}</span>`;
+      const ops=j.status==='running'?`<button class="btn btn-p" onclick="openLoginProgress('${esc(n)}')">${j.challenge?'处理登录验证':'查看登录进度'}</button>`
+        :'<div class="video-wrap">'+(j.retryable?`<button class="btn" onclick="retryAddJob('${esc(n)}')">重试</button>`
+          :`<button class="btn" onclick="retryLogin('${esc(n)}')">重新添加</button>`)
           +`<button class="btn btn-danger" onclick="deleteAddJob('${esc(n)}')">删除</button></div>`;
       return ['',`<span class="account-id" translate="no">${esc(n)}</span>`,accLabel(j),state,'',src,'','','',fmt(j.started_at),'',ops];
     });
@@ -3603,138 +3602,178 @@ async function submitBatchAdd(){
   refresh();
 }
 
-let addMode='google';
+let addSite='',addMode='',loginPlatforms={};
+
 function nextAccName(){
   try{return nextFreeAccName(takenAccNames());}catch(e){return 'acc1';}
 }
 function addModeSwitch(){
-  return `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
-    <button class="btn ${addMode==='google'?'btn-p':''}" onclick="setAddMode('google')">Google 登录</button>
-    <button class="btn ${addMode==='apple'?'btn-p':''}" onclick="setAddMode('apple')">Apple 登录</button>
-    <button class="btn ${addMode==='cookie'?'btn-p':''}" onclick="setAddMode('cookie')">Cookie 导入</button>
-  </div>`;
+  return `<label for="f_site">账号平台</label>
+    <select id="f_site" onchange="setAddSite(this.value)">
+      ${Object.entries(loginPlatforms).map(([key,site])=>
+        `<option value="${esc(key)}" ${addSite===key?'selected':''}>${esc(site.label)}</option>`).join('')}
+    </select>
+    <label id="addMethodLabel">添加方式</label>
+    <div role="group" aria-labelledby="addMethodLabel" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      ${Object.entries(loginPlatforms[addSite].methods).map(([key,method])=>
+        `<button class="btn ${addMode===key?'btn-p':''}" data-mode="${esc(key)}" aria-pressed="${addMode===key}" onclick="setAddMode(this.dataset.mode)">${esc(method.label)}</button>`).join('')}
+    </div>`;
 }
-function setAddMode(m){addMode=m;renderAddAccountForm();if(addProxyLoading)finishAddProxyChoices(dialogEpoch);}
+function setAddSite(site){
+  if(site===addSite||!loginPlatforms[site])return;
+  addSite=site;
+  addMode='';
+  setAddMode(Object.keys(loginPlatforms[site].methods)[0]);
+  q('#f_site').focus();
+}
+function setAddMode(m){
+  if(m===addMode||!loginPlatforms[addSite].methods[m])return;
+  const name=q('#f_name').value;
+  addMode=m;renderAddAccountForm();
+  q('#f_name').value=name;
+  if(addProxyLoading)finishAddProxyChoices(dialogEpoch);
+}
 async function openAddAccount(){
-  addProxyLoading=true;addProxyError=false;
-  addMode='google';singleAddProxy='';renderAddAccountForm();
+  if(!Object.keys(loginPlatforms).length){
+    const epoch=dialogEpoch;
+    try{await loadAccounts();}catch(e){return alert(dialogText`${e.message}`);}
+    if(epoch!==dialogEpoch)return;
+  }
+  addSite=Object.keys(loginPlatforms)[0];
+  if(!addSite)return alert('未找到可用的登录方式，请刷新面板');
+  addMode=Object.keys(loginPlatforms[addSite].methods)[0];
+  addProxyLoading=true;addProxyError=false;singleAddProxy='';renderAddAccountForm();
   await finishAddProxyChoices(dialogEpoch);
 }
-function renderAddAccountForm(){
-  const def=nextAccName();
-  const sw=addModeSwitch();
-  if(addMode==='cookie'){
-    showDlg(`<h2>添加账号</h2>${sw}
-      <label>账号名</label><input id="f_name" value="${def}">
-      ${addProxyPicker(false)}
-      <label>Cookie JSON</label>
-      <textarea id="f_cookies" rows="13" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:12px;font-family:ui-monospace,Consolas,monospace;margin-top:4px" placeholder='{"format":"...","cookies":[{"name":"sessionid",...}]}'></textarea>
-      <div class="hint" style="margin-top:6px">粘贴 Cookie-Editor / EditThisCookie 等扩展导出的完整 JSON。</div>
+
+const loginForms={
+  google:{
+    button:'开始登录',
+    fields:()=>`<label>Google 邮箱</label><input id="f_email" placeholder="xxx@yy.asia">
+      <label>密码</label><input id="f_pass" type="password">
+      <label>TOTP 密钥</label><input id="f_totp" type="password" autocomplete="off" placeholder="2FA secret">
+      <p class="hint">服务器会加密保存登录凭据，用于登录失效后自动重登。</p>`,
+    values:()=>({email:q('#f_email').value.trim(),password:q('#f_pass').value,totp:q('#f_totp').value.trim()})
+  },
+  apple:{
+    button:'开始 Apple 登录',
+    fields:()=>`<label>Apple 账号</label><input id="f_email" autocomplete="off" placeholder="电子邮件或电话号码">
+      <label>密码</label><input id="f_pass" type="password" autocomplete="new-password">
+      <p class="hint">请先选择账号代理。若出现双重验证，请在面板输入受信任设备收到的六位验证码。</p>
+      <p class="hint">密码和验证码仅用于本次登录，不保存。登录完成后保存账号的独立浏览器登录态。</p>`,
+    values:()=>({email:q('#f_email').value.trim(),password:q('#f_pass').value})
+  },
+  cookie:{
+    button:'导入账号',
+    fields:()=>`<label>Cookie JSON</label>
+      <textarea id="f_cookies" rows="10" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:12px;font-family:ui-monospace,Consolas,monospace;margin-top:4px"></textarea>
+      <div class="hint" style="margin-top:6px">请粘贴从${esc(loginPlatforms[addSite].label)}导出的完整 Cookie JSON。</div>
       <label style="margin-top:10px;display:flex;align-items:flex-start;gap:6px;color:var(--sub)">
         <input type="checkbox" id="f_skip" style="margin-top:2px;width:auto">
-        <span>跳过在线验证：服务器没有 JP/KR 代理时 dola 会地区限制；勾选后可先导入账号，配好代理后在账号列表点“验证”。</span>
-      </label>
-      <div class="row"><button class="btn" onclick="hide('dlg')">取消</button><button class="btn btn-p" ${addProxyLoading||addProxyError?'disabled':''} onclick="submitAddCookie()">导入账号</button></div>`);
-    return;
+        <span>跳过在线验证，稍后在账号列表点“验证”。</span>
+      </label>`,
+    values:()=>({cookies:q('#f_cookies').value.trim(),cookie_skip_verify:q('#f_skip').checked})
+  },
+  qr:{
+    button:'打开豆包扫码',
+    fields:()=>`<div class="dlg-sec">
+        <strong>在豆包官网扫码</strong>
+        <p class="hint">浏览器会在运行服务的电脑上打开。请在 5 分钟内用豆包或飞书 App 扫码并确认，关闭窗口可取消。</p>
+        <p class="hint">登录后将保存此账号的登录态并在线验证。无法看到服务主机桌面时，请选择 Cookie 导入。</p>
+      </div>`,
+    values:()=>({})
   }
-  if(addMode==='apple'){
-    showDlg(`<h2>添加账号</h2>${sw}
-      <label>账号名</label><input id="f_name" value="${def}">
-      ${addProxyPicker(false,true)}
-      <label>Apple 账号</label><input id="f_email" autocomplete="off" placeholder="电子邮件或电话号码">
-      <label>密码</label><input id="f_pass" type="password" autocomplete="new-password">
-      <p class="hint">请先选择账号代理。登录使用 Apple 官方授权页；若出现双重验证，请在面板输入受信任设备收到的六位验证码。</p>
-      <p class="hint">密码和验证码仅用于本次登录，不保存。登录完成后保存账号的独立浏览器登录态。</p>
-      <div class="row"><button class="btn" onclick="hide('dlg')">取消</button><button class="btn btn-p" ${addProxyLoading||addProxyError?'disabled':''} onclick="submitAddApple()">开始 Apple 登录</button></div>`);
-    return;
-  }
-  showDlg(`<h2>添加账号</h2>${sw}
-    <label>账号名</label><input id="f_name" value="${def}">
-      ${addProxyPicker(false)}
-    <label>Google 邮箱</label><input id="f_email" placeholder="xxx@yy.asia">
-    <label>密码</label><input id="f_pass" type="password">
-    <label>TOTP 密钥</label><input id="f_totp" placeholder="2FA secret">
-    <div class="row"><button class="btn" onclick="hide('dlg')">取消</button><button class="btn btn-p" ${addProxyLoading||addProxyError?'disabled':''} onclick="submitAddAccount()">开始登录</button></div>`);
+};
+function renderAddAccountForm(){
+  const method=loginPlatforms[addSite].methods[addMode],form=loginForms[method.form];
+  if(!form)return showDlg(`<h2>添加账号</h2>${addModeSwitch()}<p>当前版本不支持此表单，请更新面板。</p><button class="btn" onclick="hide('dlg')">关闭</button>`);
+  showDlg(`<h2>添加账号</h2>${addModeSwitch()}
+    <label for="f_name">账号名</label><input id="f_name" value="${esc(nextAccName())}">
+    ${addProxyPicker(false,method.requires_proxy)}
+    ${form.fields()}
+    <div class="row"><button class="btn" onclick="hide('dlg')">取消</button>
+    <button class="btn btn-p" ${addProxyLoading||addProxyError?'disabled':''} onclick="submitAddAccount()">${form.button}</button></div>`);
 }
 async function submitAddAccount(){
   if(addProxyLoading||addProxyError)return;
-  const body={name:q('#f_name').value.trim(),email:q('#f_email').value.trim(),password:q('#f_pass').value,totp:q('#f_totp').value.trim(),proxy_id:singleAddProxy||null};
-  if(!body.name||!body.email||!body.password)return alert('请填写账号名/邮箱/密码');
-  try{await api('/api/admin/accounts',{method:'POST',body});}catch(e){return alert(dialogText`${e.message}`);}
-  hide('dlg');refresh();
-}
-async function submitAddCookie(){
-  if(addProxyLoading||addProxyError)return;
-  const body={name:q('#f_name').value.trim(),email:'',password:'',totp:'',cookies:q('#f_cookies').value.trim(),cookie_skip_verify:q('#f_skip').checked,proxy_id:singleAddProxy||null};
+  const method=loginPlatforms[addSite].methods[addMode];
+  const body={site:addSite,login_method:addMode,name:q('#f_name').value.trim(),proxy_id:singleAddProxy||null,
+    ...loginForms[method.form].values()};
   if(!body.name)return alert('请填写账号名');
-  if(!body.cookies)return alert('请粘贴 Cookie JSON');
-  try{JSON.parse(body.cookies);}catch(e){return alert('Cookie JSON 解析失败：'+e.message);}
-  try{await api('/api/admin/accounts',{method:'POST',body});}catch(e){return alert(dialogText`${e.message}`);}
-  hide('dlg');refresh();
-}
-
-let appleProgressTimer=null,appleProgressName='',appleChallengeId='';
-function stopAppleProgress(){clearTimeout(appleProgressTimer);appleProgressTimer=null;appleProgressName='';appleChallengeId='';}
-async function submitAddApple(){
-  if(addProxyLoading||addProxyError)return;
-  const body={name:q('#f_name').value.trim(),email:q('#f_email').value.trim(),password:q('#f_pass').value,login_method:'apple',proxy_id:singleAddProxy||null};
-  if(!body.name||!body.email||!body.password)return alert('请填写账号名/Apple 账号/密码');
-  if(!body.proxy_id)return alert('请选择 Apple 账号使用的代理');
-  const button=q('#dlg .btn-p:last-child'),epoch=dialogEpoch;if(button)button.disabled=true;
+  if('email' in body&&(!body.email||!body.password))return alert('请填写账号和密码');
+  if(method.requires_proxy&&!body.proxy_id)return alert('请选择账号代理');
+  if('cookies' in body){
+    if(!body.cookies)return alert('请粘贴 Cookie JSON');
+    try{JSON.parse(body.cookies);}catch(e){return alert('Cookie JSON 格式错误');}
+  }
+  const button=q('#dlg .row .btn-p'),epoch=dialogEpoch;
+  button.disabled=true;
   try{await api('/api/admin/accounts',{method:'POST',body});}
-  catch(e){body.password='';if(epoch!==dialogEpoch)return;if(button)button.disabled=false;q('#f_pass').value='';return alert(dialogText`${e.message}`);}
-  body.password='';if(epoch!==dialogEpoch){refresh();return;}q('#f_pass').value='';
-  openAppleProgress(body.name);refresh();
+  catch(e){
+    if(epoch!==dialogEpoch)return;
+    button.disabled=false;
+    if(q('#f_pass'))q('#f_pass').value='';
+    return alert(dialogText`${e.message}`);
+  }
+  if(epoch===dialogEpoch)openLoginProgress(body.name,method.label);
+  refresh();
 }
-async function retryAppleLogin(name){
+async function retryLogin(name){
   let job;try{job=(await api('/api/admin/jobs')).jobs[name];}catch(e){return alert(dialogText`${e.message}`);}
-  addMode='apple';singleAddProxy='';addProxyLoading=true;addProxyError=false;renderAddAccountForm();
-  q('#f_name').value=name;q('#f_email').value=job?.email||'';
+  if(!loginPlatforms[job?.site]?.methods[job.method])return openAddAccount();
+  addSite=job.site;addMode=job.method;singleAddProxy='';addProxyLoading=true;addProxyError=false;renderAddAccountForm();
+  q('#f_name').value=name;
+  if(q('#f_email'))q('#f_email').value=job.email||'';
   await finishAddProxyChoices(dialogEpoch);
 }
-function openAppleProgress(name){
-  showDlg(`<h2>Apple 登录</h2><p translate="no">${esc(name)}</p>
-    <p id="appleStage" role="status">正在读取登录进度…</p>
-    <div id="appleCodeBox" hidden><label>六位验证码</label><input id="appleCode" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
-      <button class="btn btn-p" onclick="submitAppleAnswer()">提交验证码</button></div>
-    <button id="appleContinue" class="btn btn-p" hidden onclick="submitAppleAnswer()">确认继续授权</button>
-    <p id="appleFeedback" role="alert" class="hint"></p>
-    <div class="row"><button class="btn" onclick="hide('dlg')">关闭窗口，后台继续</button><button id="appleCancel" class="btn btn-danger" onclick="cancelAppleLogin()">取消登录</button></div>`);
-  appleProgressName=name;pollAppleProgress(dialogEpoch);
+
+let loginProgressTimer=null,loginProgressName='',loginChallengeId='';
+function stopLoginProgress(){clearTimeout(loginProgressTimer);loginProgressTimer=null;loginProgressName='';loginChallengeId='';}
+function openLoginProgress(name,label='添加账号'){
+  showDlg(`<h2>${esc(label)}</h2><p translate="no">${esc(name)}</p>
+    <p id="loginStage" role="status">正在读取登录进度…</p>
+    <div id="loginCodeBox" hidden><label>六位验证码</label><input id="loginCode" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+      <button class="btn btn-p" onclick="submitLoginAnswer()">提交验证码</button></div>
+    <button id="loginContinue" class="btn btn-p" hidden onclick="submitLoginAnswer()">确认继续授权</button>
+    <p id="loginFeedback" role="alert" class="hint"></p>
+    <div class="row"><button id="loginClose" class="btn" onclick="hide('dlg')">关闭窗口，后台继续</button><button id="loginCancel" hidden class="btn btn-danger" onclick="cancelLogin()">取消登录</button></div>`);
+  loginProgressName=name;pollLoginProgress(dialogEpoch);
 }
-async function pollAppleProgress(epoch){
-  const name=appleProgressName;
+async function pollLoginProgress(epoch){
+  const name=loginProgressName;
   if(!name||epoch!==dialogEpoch)return;
   try{
     const job=(await api('/api/admin/jobs')).jobs[name];
-    if(epoch!==dialogEpoch||name!==appleProgressName)return;
+    if(epoch!==dialogEpoch||name!==loginProgressName)return;
     const running=job?.status==='running';
-    q('#appleStage').textContent=running?(job.stage||'等待 Apple 登录'):job?.status==='success'?'Apple 登录成功，账号已加入号池':job?.error||'登录任务已结束';
+    const done=job?.verified===false?'账号已加入号池，登录态尚未验证，请到账号列表点“验证”。':'登录成功，账号已加入号池';
+    q('#loginStage').textContent=running?(job.stage||'等待登录'):job?.status==='success'?done:job?.error||'登录任务已结束';
+    q('#loginClose').textContent=running?'关闭窗口，后台继续':'关闭';
     const challenge=running?job.challenge:null;
-    if(appleChallengeId!==(challenge?.id||''))q('#appleCode').value='';
-    appleChallengeId=challenge?.id||'';
-    q('#appleCodeBox').hidden=challenge?.kind!=='code';q('#appleContinue').hidden=challenge?.kind!=='continue';
-    q('#appleCancel').hidden=!running;
-    if(!running){q('#appleFeedback').textContent='';stopAppleProgress();refresh();return;}
-  }catch(e){if(epoch!==dialogEpoch)return;q('#appleFeedback').textContent=e.message;}
-  if(epoch===dialogEpoch&&appleProgressName)appleProgressTimer=setTimeout(()=>pollAppleProgress(epoch),2000);
+    if(loginChallengeId!==(challenge?.id||''))q('#loginCode').value='';
+    loginChallengeId=challenge?.id||'';
+    q('#loginCodeBox').hidden=challenge?.kind!=='code';q('#loginContinue').hidden=challenge?.kind!=='continue';
+    q('#loginCancel').hidden=!running||!job.cancellable||job.phase==='initializing';
+    if(!running){q('#loginFeedback').textContent='';stopLoginProgress();refresh();return;}
+  }catch(e){if(epoch!==dialogEpoch)return;q('#loginFeedback').textContent=e.message;}
+  if(epoch===dialogEpoch&&loginProgressName)loginProgressTimer=setTimeout(()=>pollLoginProgress(epoch),2000);
 }
-async function submitAppleAnswer(){
-  if(!appleProgressName||!appleChallengeId)return;
-  const name=appleProgressName,epoch=dialogEpoch,id=appleChallengeId;
-  const code=q('#appleCodeBox').hidden?'':q('#appleCode').value.trim();
-  if(!q('#appleCodeBox').hidden&&!/^\d{6}$/.test(code))return alert('请输入 Apple 的六位验证码');
-  q('#appleCode').value='';q('#appleFeedback').textContent='正在提交…';
+async function submitLoginAnswer(){
+  if(!loginProgressName||!loginChallengeId)return;
+  const name=loginProgressName,epoch=dialogEpoch,id=loginChallengeId;
+  const code=q('#loginCodeBox').hidden?'':q('#loginCode').value.trim();
+  if(!q('#loginCodeBox').hidden&&!/^\d{6}$/.test(code))return alert('请输入六位验证码');
+  q('#loginCode').value='';q('#loginFeedback').textContent='正在提交…';
   try{
-    await api('/api/admin/jobs/'+encodeURIComponent(name)+'/apple-answer',{method:'POST',body:{challenge_id:id,code}});
-    if(epoch===dialogEpoch){appleChallengeId='';q('#appleCodeBox').hidden=true;q('#appleContinue').hidden=true;q('#appleFeedback').textContent='已提交，正在等待 Apple 返回结果';}
-  }catch(e){if(epoch===dialogEpoch)q('#appleFeedback').textContent=e.message;}
+    await api('/api/admin/jobs/'+encodeURIComponent(name)+'/login-answer',{method:'POST',body:{challenge_id:id,code}});
+    if(epoch===dialogEpoch&&loginChallengeId===id){loginChallengeId='';q('#loginCodeBox').hidden=true;q('#loginContinue').hidden=true;q('#loginFeedback').textContent='已提交，正在等待授权结果';}
+  }catch(e){if(epoch===dialogEpoch&&loginChallengeId===id)q('#loginFeedback').textContent=e.message;}
 }
-async function cancelAppleLogin(){
-  const name=appleProgressName,epoch=dialogEpoch;if(!name)return;
-  const button=q('#appleCancel');button.disabled=true;
-  try{await api('/api/admin/jobs/'+encodeURIComponent(name)+'/apple-cancel',{method:'POST'});if(epoch===dialogEpoch){clearTimeout(appleProgressTimer);pollAppleProgress(epoch);}refresh();}
-  catch(e){if(epoch===dialogEpoch){button.disabled=false;q('#appleFeedback').textContent=e.message;}}
+async function cancelLogin(){
+  const name=loginProgressName,epoch=dialogEpoch;if(!name)return;
+  const button=q('#loginCancel');button.disabled=true;
+  try{await api('/api/admin/jobs/'+encodeURIComponent(name)+'/login-cancel',{method:'POST'});if(epoch===dialogEpoch){clearTimeout(loginProgressTimer);pollLoginProgress(epoch);}refresh();}
+  catch(e){if(epoch===dialogEpoch){button.disabled=false;q('#loginFeedback').textContent=e.message;}}
 }
 
 /* ---- 代理管理 ---- */
@@ -4785,7 +4824,7 @@ async function copy(text){
   }
 }
 
-function showDlg(html){dialogEpoch++;stopAppleProgress();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();q('#dlgBox').innerHTML=html;show('dlg');}
+function showDlg(html){dialogEpoch++;stopLoginProgress();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();q('#dlgBox').innerHTML=html;show('dlg');}
 
 /* ---- 压力测试 ---- */
 let stressPollTimer=null;
@@ -4844,7 +4883,7 @@ async function startStress(){
 sideMiniView();
 (async function boot(){
   await rememberPageVersion();
-  try{ await api('/api/admin/accounts'); hide('loginMask'); shellEnter(); refresh(); checkUpdateBadge(); }
+  try{ const initial=await api('/api/admin/accounts');loginPlatforms=initial.login_platforms||{}; hide('loginMask'); shellEnter(); refresh(); checkUpdateBadge(); }
   catch(e){ /* 401 已在 api() 内触发 showLogin */ }
 })();
 timer=setInterval(()=>{if(autoRefresh)refresh();},10000);

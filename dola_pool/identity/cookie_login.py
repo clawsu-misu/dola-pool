@@ -50,6 +50,18 @@ def normalize_cookies(data) -> list[dict]:
     return out
 
 
+def validate_cookie_site(data, site: str) -> None:
+    """单账号导入必须能明确识别所选站点，扩展附带的无关域名不参与匹配。"""
+    from dola_pool.generation import sites
+
+    cookies = normalize_cookies(data)
+    hosts = {str(c.get("domain") or "").lower().lstrip(".") for c in cookies}
+    matches = {s for s in (sites.DOLA, sites.DOUBAO)
+               if any(h == f"{s}.com" or h.endswith(f".{s}.com") for h in hosts)}
+    if matches != {site} or sites.site_of_cookies(cookies) != site:
+        raise ValueError("Cookie 与所选平台不匹配，请只导出该平台的 Cookie")
+
+
 def normalize_storage_bundle(data) -> dict:
     """从导入数据中提取完整 web storage。
 

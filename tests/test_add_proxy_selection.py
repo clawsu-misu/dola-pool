@@ -118,7 +118,12 @@ def test_google_binding_precedes_login(monkeypatch):
     monkeypatch.setattr(server, "add_account_flow", login)
     monkeypatch.setattr(server, "pool", SimpleNamespace(ensure_account=lambda *a: None,
         set_email=lambda *a: None, set_source=lambda *a: None, set_login_status=lambda *a: None))
-    run(server._run_add_job("acc1", "test@example.com", "test-only", "", proxy_id="p2"))
+    monkeypatch.setattr(server, "get_account_proxy", lambda name: None)
+    async def add():
+        service = server._login_service()
+        await service.start(*service.prepare(server.AccountAdd(
+            name="acc1", email="test@example.com", password="test-only", proxy_id="p2")))
+    run(add())
     assert server.JOBS["acc1"]["status"] == "success"
     assert events == [("bind", "p2"), ("login",)]
 
@@ -135,5 +140,9 @@ def test_single_cookie_job_passes_proxy_to_import(monkeypatch):
     monkeypatch.setattr(server, "ADD_SEM_HOLDER", {"what": ""})
     monkeypatch.setattr(server, "pool", SimpleNamespace(ensure_account=lambda *a: None,
         set_email=lambda *a: None, set_source=lambda *a: None, set_login_status=lambda *a: None))
-    run(server._run_add_job("acc1", "", "", "", cookies="[]", cookie_skip_verify=True, proxy_id="p1"))
+    async def add():
+        service = server._login_service()
+        await service.start(*service.prepare(server.AccountAdd(name="acc1", cookie_skip_verify=True,
+            cookies='[{"name":"a","value":"x","domain":".dola.com"}]', proxy_id="p1")))
+    run(add())
     assert seen == [{"require_login": False, "proxy_id": "p1"}]

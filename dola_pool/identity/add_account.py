@@ -3,7 +3,6 @@
 用法：python add_account.py <账号名> "email----password----totp_secret"
 
 只登录存 profile，不发送任何视频请求。失败抛 RuntimeError（供面板 jobs 捕获）。
-Google 页有反自动化检测，用 headful 提高成功率；失败会截图 dbg_add_account.png。
 """
 import asyncio
 import base64
@@ -12,11 +11,16 @@ import hmac
 import struct
 import sys
 import time
-from pathlib import Path
+from urllib.parse import urlsplit
 
-from patchright.async_api import async_playwright
+from dola_pool.automation.browser import proxy_kwargs_for
+from .login.platforms import DOLA
+from .login.runtime import account_profile, login_window
 
-from dola_pool.automation.browser import LAUNCH_ARGS, proxy_kwargs_for
+
+def _google_page(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.scheme == "https" and parsed.hostname == "accounts.google.com"
 
 
 def totp(secret: str, period: int = 30, digits: int = 6) -> str:
@@ -34,7 +38,7 @@ async def google_login(g, email: str, password: str, secret: str):
     """状态机跑完 Google 登录：选账号/邮箱/密码/2FA/授权同意页/年龄确认，直到离开 accounts.google.com。"""
     for step in range(20):
         await g.wait_for_timeout(2500)
-        if "accounts.google.com" not in g.url:
+        if not _google_page(g.url):
             print("[google] 已离开 Google 域（OAuth 回跳）", flush=True)
             return
         # 1) 选择账号页（严格用 URL 判定，同意页也显示邮箱会误判）
@@ -84,7 +88,6 @@ async def google_login(g, email: str, password: str, secret: str):
             if not secret:
                 raise RuntimeError("Google 要求两步验证，但未提供 TOTP 密钥")
             code = totp(secret)
-            print(f"[google] 2FA 页 → TOTP={code}", flush=True)
             await g.fill('input[type="tel"]', code)
             await g.click("#totpNext")
             continue
@@ -99,36 +102,25 @@ async def google_login(g, email: str, password: str, secret: str):
             print(f"[dola] 年龄确认 → JS click OK = {ok}", flush=True)
             await g.wait_for_timeout(1500)
             continue
-        txt = await g.evaluate("() => (document.body && document.body.innerText || '').slice(0, 300)")
-        print(f"[google] step{step} 未识别页面 url={g.url[:80]} text={txt[:200]}", flush=True)
-    if "accounts.google.com" in g.url:
-        await g.screenshot(path="dbg_google2.png")
-        raise RuntimeError("Google 登录 20 步内未完成（截图 dbg_google2.png）")
+    if _google_page(g.url):
+        raise RuntimeError("Google 登录未完成，请检查账号是否需要额外确认")
 
 
 async def add_account_flow(account: str, email: str, password: str, secret: str,
                            force_login: bool = False) -> bool:
     """完整加号流程；成功返回 True，任何失败抛 RuntimeError。"""
-    profile_dir = Path("accounts") / account
-    profile_dir.mkdir(parents=True, exist_ok=True)
-
-    async with async_playwright() as p:
-        kwargs = {"headless": False, "args": LAUNCH_ARGS,
-                  "locale": "ja-JP", "timezone_id": "Asia/Tokyo"}
-        proxy_kwargs = proxy_kwargs_for(account)
-        if proxy_kwargs:
-            kwargs["proxy"] = proxy_kwargs
-        context = await p.chromium.launch_persistent_context(str(profile_dir), **kwargs)
-        try:
+    proxy = await asyncio.to_thread(proxy_kwargs_for, account)
+    with account_profile(account, allow_existing=True) as profile_dir:
+        async with login_window(DOLA, proxy, profile=profile_dir) as context:
             if force_login:
                 # 强制重新登录：先清掉旧的 dola 会话 cookie，避免“已有登录态”跳过
                 await context.clear_cookies()
             page = context.pages[0] if context.pages else await context.new_page()
-            await page.goto("https://www.dola.com/chat", timeout=60000)
+            await page.goto(DOLA.chat_url, timeout=60000)
             await page.wait_for_timeout(4000)
 
             cookies = await context.cookies("https://www.dola.com")
-            if not force_login and any(c["name"] == "sessionid" and c["value"] for c in cookies):
+            if not force_login and DOLA.signed_in(cookies):
                 print(f"[{account}] 已有登录态，无需登录", flush=True)
                 return True
 
@@ -146,21 +138,18 @@ async def add_account_flow(account: str, email: str, password: str, secret: str,
             g = None
             deadline = time.time() + 25
             while time.time() < deadline:
-                if "accounts.google.com" in page.url:
+                if _google_page(page.url):
                     g = page
                     break
                 g = next(
-                    (pg for pg in context.pages if "accounts.google.com" in pg.url),
+                    (pg for pg in context.pages if _google_page(pg.url)),
                     None,
                 )
                 if g is not None:
                     break
                 await page.wait_for_timeout(1000)
             if g is None:
-                await page.screenshot(path="dbg_add_account.png")
-                raise RuntimeError(
-                    "未跳转到 Google 登录页（截图 dbg_add_account.png）"
-                )
+                raise RuntimeError("未跳转到 Google 登录页")
 
             await google_login(g, email, password, secret)
 
@@ -168,14 +157,11 @@ async def add_account_flow(account: str, email: str, password: str, secret: str,
             for _ in range(60):
                 await page.wait_for_timeout(3000)
                 cookies = await context.cookies("https://www.dola.com")
-                if any(c["name"] == "sessionid" and c["value"] for c in cookies):
-                    print(f"[{account}] ✓ 登录成功，sessionid 已写入，profile 保存到 {profile_dir}", flush=True)
+                if DOLA.signed_in(cookies):
+                    print(f"[{account}] ✓ 登录成功，sessionid 已写入", flush=True)
                     await page.wait_for_timeout(3000)
                     return True
-            await page.screenshot(path="dbg_add_account.png")
-            raise RuntimeError("3 分钟内未拿到 sessionid（截图 dbg_add_account.png）")
-        finally:
-            await context.close()
+            raise RuntimeError("3 分钟内未收到 Dola 登录确认")
 
 
 async def main():

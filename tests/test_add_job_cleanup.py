@@ -57,10 +57,11 @@ def test_retry_uses_the_saved_credentials(srv, monkeypatch):
     cred_store.store("acc63", "x@example.test", "pw", "123456")
     started = []
 
-    async def fake_job(name, email, password, totp, **kw):
-        started.append((name, email, password, totp))
+    async def fake_job(self, req, provider):
+        started.append((req.name, req.email, req.password, req.totp))
 
-    monkeypatch.setattr(server, "_run_add_job", fake_job)
+    monkeypatch.setattr(server.LoginService, "run", fake_job)
+    monkeypatch.setattr(server, "LOGIN_TASKS", {})
 
     async def go():
         r = await server.admin_add_job_retry("acc63", None)

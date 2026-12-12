@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from dola_pool.api.validation import SUPPORTED_DURATIONS
 from dola_pool.dialogue import work_reply
+from dola_pool.identity.login.models import LoginRequest
 
 
 class TestGenRequest(BaseModel):
@@ -208,20 +209,16 @@ class ImportTextBody(BaseModel):
     proxy_ids: list[str] = Field(default_factory=list, max_length=500)
 
 
-class AccountAdd(BaseModel):
-    name: str
-    email: str = ""
-    password: str = ""
-    totp: str = ""
-    cookies: str = ""
-    cookie_skip_verify: bool = False
-    proxy_id: str | None = None
-    login_method: Literal["google", "apple"] = "google"
+class AccountAdd(LoginRequest):
+    """可用的登录方式由平台注册表校验。"""
 
 
-class AppleLoginAnswer(BaseModel):
+class LoginAnswer(BaseModel):
     challenge_id: str = Field(..., min_length=1, max_length=64)
     code: str = Field("", max_length=16)
+
+
+AppleLoginAnswer = LoginAnswer
 
 
 class KeyCreate(BaseModel):

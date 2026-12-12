@@ -50,6 +50,7 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   reply(2,{});reply(3,{});await Promise.all([w1,w2]);
   assert.equal(node('#requestStatus').hidden,true);
 
+  execute('loginPlatforms='+process.argv[3]);
   const loading=execute('openAddAccount()');
   assert.equal(node('#dlg').style.display,'flex');
   assert(node('#dlgBox').innerHTML.includes('正在加载代理列表'));
@@ -74,5 +75,30 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(node('#dlg .row .btn-p').disabled,false);
   assert.equal(node('#requestStatus').hidden,true);
+
+  const dialog=()=>node('#dlgBox').innerHTML;
+  node('#f_site').focus=()=>{};
+  const opening=execute('openAddAccount()');
+  assert.match(dialog(),/Google 登录[\s\S]*Apple 登录[\s\S]*Cookie 导入/);
+  assert(!dialog().includes('扫码登录'));
+  node('#f_name').value='my_account';
+  execute("setAddSite('doubao')");
+  reply(8,{proxies:[]});await opening;
+  assert.match(dialog(),/扫码登录[\s\S]*Cookie 导入/);
+  assert(!/Google|Apple|f_pass|f_cookies/.test(dialog()));
+  assert.equal(node('#f_name').value,'my_account');
+  execute("setAddMode('cookie')");
+  assert.match(dialog(),/豆包（Doubao）导出/);
+  execute("setAddMode('qr');refresh=()=>{}");
+  const start=execute('submitAddAccount()');
+  assert.deepStrictEqual(JSON.parse(requests[9].options.body),
+    {site:'doubao',login_method:'qr',name:'my_account',proxy_id:null});
+  reply(9,{job:'running'});await start;
+  assert(dialog().includes('正在读取登录进度'));
+  reply(10,{jobs:{my_account:{status:'success',verified:false}}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(node('#loginStage').textContent.includes('尚未验证'));
+  execute("setAddSite('dola')");
+  assert.match(dialog(),/Google 邮箱/);
   console.log('local controls, pending GET deduplication, immediate dialogs, input preservation, stale response and retry: passed');
 })().catch(e=>{console.error(e);process.exit(1)});

@@ -58,8 +58,9 @@ def test_add_job_reports_queue_holder_stage_and_finish(monkeypatch):
         monkeypatch.setattr(server, "ADD_ACCOUNT_SEM", sem)
         await sem.acquire()                                    # 别的号在自动重登
         server.ADD_SEM_HOLDER["what"] = "acc6 自动重登"
-        task = asyncio.get_running_loop().create_task(
-            server._run_add_job("zz_new", "", "", "", cookies='[{"name":"sessionid","value":"x"}]'))
+        service = server._login_service()
+        task = service.start(*service.prepare(server.AccountAdd(
+            name="zz_new", cookies='[{"name":"sessionid","value":"x","domain":".dola.com"}]')))
         await asyncio.sleep(0.05)
         queued = server.JOBS["zz_new"]["stage"]
         server.ADD_SEM_HOLDER["what"] = ""

@@ -32,9 +32,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import config
 from dola_pool.identity import cred_store, user_store
 from dola_pool.identity.add_account import add_account_flow
-from dola_pool.identity.apple_login import AppleLoginControl, apple_login_flow
+from dola_pool.identity.apple_login import apple_login_flow
+from dola_pool.identity.login.interaction import LoginControl
+from dola_pool.identity.login.models import LoginActions
+from dola_pool.identity.login.providers import default_registry
+from dola_pool.identity.login.service import LoginService
 from dola_pool.identity.cookie_export import CookieExportError, build_export
 from dola_pool.identity.cookie_login import import_cookie_account, import_cookie_accounts_from_text
+from dola_pool.identity.doubao_login import doubao_login_flow
 from dola_pool.identity.credential_import import allocate_credentials, parse_account_text
 from dola_pool.identity.user_store import create_user as user_create
 from dola_pool.identity.user_store import delete_user as user_delete
@@ -50,7 +55,7 @@ from dola_pool.api.admin_schemas import (
     AdminLogin,
     AdminUserCreate,
     AdminUserUpdate,
-    AppleLoginAnswer,
+    LoginAnswer,
     BatchAccountsBody,
     BatchIds,
     BatchProxyBody,
@@ -187,8 +192,10 @@ app.mount("/thumbs", StaticFiles(directory=config.THUMB_DIR), name="thumbs")
 
 # 后台 jobs（加号/验证），内存态
 JOBS: dict[str, dict] = {}
-APPLE_LOGINS: dict[str, AppleLoginControl] = {}
-APPLE_ADD_TASKS: dict[str, asyncio.Task] = {}
+AppleLoginAnswer = LoginAnswer  # 兼容旧版管理脚本
+LOGIN_REGISTRY = default_registry()
+LOGIN_CONTROLS: dict[str, LoginControl] = {}
+LOGIN_TASKS: dict[str, asyncio.Task] = {}
 # 账号级「测试生成」任务（内存态）：指定某个账号出片，观察是否成功
 TEST_JOBS: dict[str, dict] = {}
 # 账号登录态自动刷新（防抖：同一账号刷新间隔）
@@ -2531,6 +2538,7 @@ async def admin_accounts(x_admin_key: str | None = Header(default=None)):
         acc["exit_probe_detail"] = sess.get("last_probe_detail", "")
     return {
         "v20_durations": list(config.V20_DURATIONS),
+        "login_platforms": LOGIN_REGISTRY.catalog(),
         "accounts": accounts,
         "engine": pool.engine_snapshot(),
         "next_reset_at": pool.next_quota_reset_at(),
@@ -3441,16 +3449,13 @@ async def admin_import_accounts(body: ImportTextBody,
                     errors.append(f"{name}: 邮箱已存在于 {','.join(dups)}")
                     continue
                 try:
-                    if selected_proxies:
-                        proxy_id = selected_proxies[assigned % len(selected_proxies)]
-                        assigned += 1
-                        await asyncio.to_thread(bind_selected_proxy, name, proxy_id)
+                    proxy_id = selected_proxies[assigned % len(selected_proxies)] if selected_proxies else None
+                    assigned += 1
                     ADD_SEM_HOLDER["what"] = f"批量登录（{name}）"
-                    await add_account_flow(name, cred.email, cred.password, cred.totp)
-                    pool.ensure_account(name)
-                    pool.set_email(name, cred.email)
-                    pool.set_source(name, "login")
-                    pool.set_login_status(name, True)
+                    service = _login_service()
+                    req, provider = service.prepare(AccountAdd(
+                        name=name, email=cred.email, password=cred.password, totp=cred.totp, proxy_id=proxy_id))
+                    await service.execute(req, provider, LoginControl(lambda **fields: None))
                     if cred.email:
                         cred_store.store(name, cred.email, cred.password, cred.totp)
                     created.append(name)
@@ -3727,64 +3732,14 @@ async def admin_user_delete(username: str,
     return {"ok": True}
 
 
-def _add_job_stage(name: str, stage: str) -> None:
-    if name in JOBS:
-        JOBS[name] = {**JOBS[name], "stage": stage}
-
-
-async def _run_add_job(name: str, email: str, password: str, totp: str,
-                       cookies: str = "", cookie_skip_verify: bool = False,
-                       proxy_id: str | None = None, login_method: str = "google") -> None:
-    JOBS[name] = {"kind": "add", "status": "running", "email": email,
-                  "source": "cookie" if cookies else ("apple" if login_method == "apple" else "login"),
-                  "error": "", "started_at": time.time(), "stage": "排队中"}
-    try:
-        if ADD_ACCOUNT_SEM.locked():
-            _add_job_stage(name, "排队中：前面还有 " + (ADD_SEM_HOLDER["what"] or "其他加号任务"))
-        async with ADD_ACCOUNT_SEM:
-            ADD_SEM_HOLDER["what"] = f"{name} 加号"
-            if cookies:
-                _add_job_stage(name, "导入 Cookie" + ("" if cookie_skip_verify else " 并在线验证登录态"))
-                result = await import_cookie_account(
-                    name, json.loads(cookies),
-                    require_login=not cookie_skip_verify,
-                    **({"proxy_id": proxy_id} if proxy_id else {}),
-                )
-                pool.ensure_account(name)
-                pool.set_email(name, email)
-                pool.set_source(name, "cookie")
-                pool.set_login_status(name, bool(result.get("verified")))
-            else:
-                if proxy_id:
-                    await asyncio.to_thread(bind_selected_proxy, name, proxy_id)
-                if login_method == "apple":
-                    def update(**fields):
-                        JOBS[name] = {**JOBS[name], **fields}
-                    control = AppleLoginControl(update)
-                    APPLE_LOGINS[name] = control
-                    await apple_login_flow(name, email, password, control)
-                    password = ""
-                else:
-                    _add_job_stage(name, "Google 登录中（打开浏览器走 OAuth，通常 1~3 分钟）")
-                    await add_account_flow(name, email, password, totp)
-                pool.ensure_account(name)
-                pool.set_email(name, email)
-                pool.set_source(name, "apple" if login_method == "apple" else "login")
-                pool.set_login_status(name, True)
-        JOBS[name] = {**JOBS[name], "status": "success", "stage": "", "finished_at": time.time()}
-    except asyncio.CancelledError:
-        JOBS[name] = {**JOBS[name], "status": "failed", "stage": "", "error": "已取消 Apple 登录",
-                      "finished_at": time.time()}
-        raise
-    except Exception as e:
-        JOBS[name] = {**JOBS[name], "status": "failed", "stage": "", "error": redact_error(e)[:300],
-                      "finished_at": time.time()}
-    finally:
-        if control := APPLE_LOGINS.pop(name, None):
-            control.clear()
-        APPLE_ADD_TASKS.pop(name, None)
-        if ADD_SEM_HOLDER["what"] == f"{name} 加号":
-            ADD_SEM_HOLDER["what"] = ""
+def _login_service() -> LoginService:
+    actions = LoginActions(
+        google=add_account_flow, apple=apple_login_flow, qr=doubao_login_flow,
+        import_cookies=import_cookie_account, bind_proxy=bind_selected_proxy,
+        get_proxy=get_account_proxy, set_proxy=set_account_proxy,
+    )
+    return LoginService(LOGIN_REGISTRY, actions, pool=pool, jobs=JOBS, controls=LOGIN_CONTROLS,
+                        tasks=LOGIN_TASKS, semaphore=ADD_ACCOUNT_SEM, holder=ADD_SEM_HOLDER)
 
 
 async def _cred_try_refresh_once() -> None:
@@ -3854,17 +3809,13 @@ async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(d
         raise HTTPException(409, "账号名已存在：" + body.name)
     if JOBS.get(body.name, {}).get("status") == "running":
         raise HTTPException(409, "add job running")
-    email = (body.email or "").strip()
-    cookies = (body.cookies or "").strip()
-    if body.login_method == "apple":
-        if cookies:
-            raise HTTPException(400, "Apple 登录不能同时导入 Cookie")
-        if not email or not body.password:
-            raise HTTPException(400, "请填写 Apple 账号和密码")
-        if not body.proxy_id and not get_account_proxy(body.name):
-            raise HTTPException(400, "Apple 登录需要选择一个已启用的账号代理")
-    if not email and not cookies:
-        raise HTTPException(400, "邮箱不能为空")
+    try:
+        req, provider = _login_service().prepare(body)
+    except json.JSONDecodeError:
+        raise HTTPException(422, "Cookie JSON 格式错误") from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    email = req.email
     if email:
         dups = pool.find_accounts_by_email(email)
         if dups:
@@ -3874,25 +3825,9 @@ async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(d
             if (job.get("kind") == "add" and job.get("status") == "running"
                     and (job.get("email") or "").strip().lower() == norm):
                 raise HTTPException(409, "该邮箱正在添加中（" + n + "），请勿重复提交")
-    if cookies:
-        try:
-            json.loads(cookies)
-        except Exception:
-            raise HTTPException(422, "cookie JSON 格式错误")
-    if email and body.login_method != "apple":
-        cred_store.store(body.name, email, body.password, body.totp)
-    JOBS[body.name] = {"kind": "add", "status": "running", "email": email,
-                       "source": "cookie" if cookies else ("apple" if body.login_method == "apple" else "login"),
-                       "error": "", "started_at": time.time(), "stage": "排队中"}
-    kwargs = {"login_method": "apple"} if body.login_method == "apple" else {}
-    task = asyncio.create_task(_run_add_job(
-        body.name, email, body.password, body.totp,
-        cookies=cookies, cookie_skip_verify=body.cookie_skip_verify,
-        proxy_id=body.proxy_id,
-        **kwargs,
-    ))
-    if body.login_method == "apple":
-        APPLE_ADD_TASKS[body.name] = task
+    if provider.save_credentials:
+        cred_store.store(req.name, req.email, req.password, req.totp)
+    _login_service().start(req, provider)
     return {"ok": True, "job": "running"}
 
 
@@ -3902,37 +3837,50 @@ async def admin_jobs(x_admin_key: str | None = Header(default=None)):
     return {"jobs": JOBS}
 
 
-@app.post("/api/admin/jobs/{name}/apple-answer")
-async def admin_apple_answer(name: str, body: AppleLoginAnswer,
-                             x_admin_key: str | None = Header(default=None)):
+@app.post("/api/admin/jobs/{name}/login-answer")
+async def admin_login_answer(name: str, body: LoginAnswer, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    control = APPLE_LOGINS.get(name)
-    if not control or JOBS.get(name, {}).get("status") != "running":
-        raise HTTPException(409, "Apple 登录已结束，请刷新账号列表")
+    return _submit_login_answer(name, body)
+
+
+def _submit_login_answer(name, body):
     try:
-        control.submit(body.challenge_id, body.code)
+        _login_service().answer(name, body.challenge_id, body.code)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     return Response(content='{"ok":true}', media_type="application/json",
                     headers={"Cache-Control": "no-store, private"})
 
 
+@app.post("/api/admin/jobs/{name}/login-cancel")
+async def admin_login_cancel(name: str, x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    return await _cancel_login(name)
+
+
+async def _cancel_login(name):
+    try:
+        await _login_service().cancel(name)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True}
+
+
+# 兼容旧面板，Apple 专用路径不能操作其他平台的任务。
+@app.post("/api/admin/jobs/{name}/apple-answer")
+async def admin_apple_answer(name: str, body: LoginAnswer, x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    if JOBS.get(name, {}).get("source") != "apple":
+        raise HTTPException(409, "Apple 登录已结束，请刷新账号列表")
+    return _submit_login_answer(name, body)
+
+
 @app.post("/api/admin/jobs/{name}/apple-cancel")
 async def admin_apple_cancel(name: str, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    task = APPLE_ADD_TASKS.get(name)
-    if not task or task.done():
+    if JOBS.get(name, {}).get("source") != "apple":
         raise HTTPException(409, "Apple 登录已结束，请刷新账号列表")
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
-    # 排队中的协程可能尚未开始执行，补齐取消状态。
-    JOBS[name] = {**JOBS[name], "status": "failed", "stage": "", "challenge": None,
-                  "error": "已取消 Apple 登录", "finished_at": time.time()}
-    APPLE_ADD_TASKS.pop(name, None)
-    return {"ok": True}
+    return await _cancel_login(name)
 
 
 def _failed_add_job(name: str) -> dict:
@@ -3949,12 +3897,15 @@ async def admin_add_job_retry(name: str, x_admin_key: str | None = Header(defaul
     """加号失败后用当初保存的邮箱 / 密码重新登录一次（代理绑定沿用）。Cookie 导入的不保存 Cookie，不能重试。"""
     _admin_auth(x_admin_key)
     job = _failed_add_job(name)
-    cred = cred_store.load(name) if job.get("source") == "login" else None
+    cred = cred_store.load(name) if job.get("retryable", job.get("source") == "login") else None
     if not cred or not cred.get("email"):
         raise HTTPException(409, "没有保存这个号的登录凭据（Cookie 导入的号请删除后重新导入）")
-    JOBS[name] = {"kind": "add", "status": "running", "email": cred["email"], "source": "login",
-                  "error": "", "started_at": time.time(), "stage": "排队中（重试）"}
-    asyncio.create_task(_run_add_job(name, cred["email"], cred.get("password") or "", cred.get("totp") or ""))
+    try:
+        req, provider = _login_service().prepare(AccountAdd(
+            name=name, site=job.get("site"), login_method=job.get("method"), **cred))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    _login_service().start(req, provider)
     return {"ok": True, "job": "running"}
 
 
