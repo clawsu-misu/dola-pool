@@ -22,12 +22,15 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import config
+from dola_pool.network import proxy_kdl
 from dola_pool.network.proxy_1024 import parse_white_api
 
 DB_PATH = Path(config.POOL_DB_PATH if hasattr(config, "POOL_DB_PATH") else "pool_usage.db")
@@ -61,6 +64,8 @@ def _default_sticky_ttl() -> int:
 # 异常里残留的 traceback 又会让那条连接（连同一个未释放的写事务）不被回收，
 # 于是锁不释放、后续每一次取连接都失败，级联成整片 500。
 _ready_paths: set[str] = set()
+# 同一进程按代理串行分配和补充，避免两个账号同时拿到同一节点或重复消耗提取额度。
+_node_locks = defaultdict(threading.RLock)
 
 
 def _connect() -> sqlite3.Connection:
@@ -154,6 +159,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         "rotate_on_risk": "INTEGER NOT NULL DEFAULT 1",
         "rotate_min_interval": "INTEGER NOT NULL DEFAULT 0",
         "extract_url": "TEXT DEFAULT ''",
+        "extract_auth": "TEXT DEFAULT ''",
         "extract_interval": "INTEGER NOT NULL DEFAULT 0",
         "extract_last_at": "REAL NOT NULL DEFAULT 0",
         "extract_last_count": "INTEGER NOT NULL DEFAULT 0",
@@ -174,6 +180,26 @@ def _safe_dict(row: sqlite3.Row, with_password: bool = False) -> dict:
     if not with_password:
         data["has_password"] = bool(data.get("password"))
         data.pop("password", None)
+        data.pop("extract_auth", None)
+        if proxy_kdl.is_endpoint(data.get("extract_url") or ""):
+            url = data["extract_url"]
+            data["extract_url"] = proxy_kdl.ENDPOINT
+            try:
+                data["kdl"] = proxy_kdl.from_link(url).options()
+            except ValueError:
+                data["kdl"] = None
+            # 旧版请求异常可能含带签名的 URL。
+            if not row["extract_auth"]:
+                data["extract_last_error"] = ""
+            match = re.match(r"快代理提取失败（(-?\d{1,6})）", data["extract_last_error"] or "")
+            if match:
+                data["extract_last_error"] = proxy_kdl.error_message(match.group(1))
+            if row["extract_auth"]:
+                try:
+                    order, _ = proxy_kdl.credentials(dict(row))
+                    data["kdl_order_hint"] = "尾号 " + order[-4:] if len(order) > 8 else "已保存"
+                except ValueError:
+                    data["kdl_order_hint"] = "无法解密，请重新填写"
     return data
 
 
@@ -216,20 +242,25 @@ def create_proxy(name: str, protocol: str, host: str, port: int,
                  rotate_min_interval: int | None = None,
                  extract_url: str = "",
                  extract_interval: int = 0,
-                 nodes_text: str = "") -> dict:
+                 nodes_text: str = "", kdl: proxy_kdl.KdlPreset | None = None) -> dict:
     name = (name or "").strip()
     protocol = (protocol or "http").strip().lower()
     host = (host or "").strip()
     mode = (mode or "static").strip().lower()
     nodes_text = (nodes_text or "").strip()
+    extract_auth = ""
+    if kdl is not None or proxy_kdl.is_endpoint(extract_url or ""):
+        if mode != "extract" or nodes_text:
+            raise ValueError("快代理预设仅支持 API 提取")
+        extract_url, extract_auth = proxy_kdl.prepare(kdl or proxy_kdl.from_link(extract_url))
     if not name:
         raise ValueError("代理名称不能为空")
     if protocol not in ("http", "https", "socks4", "socks5"):
         raise ValueError("协议仅支持 http/https/socks4/socks5")
     if mode not in PROXY_MODES:
         raise ValueError("mode 仅支持 static/dynamic/extract")
-    if mode == "extract":
-        # 动态IP：出口由节点池提供 —— 要么有提取链接，要么直接粘贴节点行。
+    if mode == "extract" and not extract_auth:
+        # 普通动态IP：出口由节点池提供 —— 要么有提取链接，要么直接粘贴节点行。
         if not (extract_url or "").strip() and not nodes_text:
             raise ValueError(
                 "动态IP 代理要么填提取链接，要么粘贴节点列表（host:port:user:pass 一行一个）")
@@ -255,13 +286,13 @@ def create_proxy(name: str, protocol: str, host: str, port: int,
             """INSERT INTO proxies
                 (id, name, protocol, host, port, username, password, remark, enabled,
                  created_at, mode, session_template, sticky_ttl, rotate_on_risk,
-                 rotate_min_interval, extract_url, extract_interval)
-                VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?)""",
+                 rotate_min_interval, extract_url, extract_interval, extract_auth)
+                VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?)""",
             (proxy_id, name, protocol, host, int(port or 0),
               username or "", password or "", remark or "", time.time(),
               mode, (session_template or "").strip(), ttl,
               1 if rotate_on_risk else 0, min_interval,
-              (extract_url or "").strip(), int(extract_interval or 0)),
+              (extract_url or "").strip(), int(extract_interval or 0), extract_auth),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
@@ -284,7 +315,7 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
                  enabled=None, mode=None, session_template=None,
                  sticky_ttl=None, rotate_on_risk=None,
                  rotate_min_interval=None, extract_url=None,
-                 extract_interval=None) -> dict:
+                 extract_interval=None, kdl: proxy_kdl.KdlPreset | None = None) -> dict:
     fields = []
     values = []
     if name is not None:
@@ -317,7 +348,21 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
             raise ValueError("mode 仅支持 static/dynamic/extract")
         fields.append("mode=?")
         values.append(mode)
-    if extract_url is not None:
+    if kdl is not None or extract_url is not None or mode in ("static", "dynamic"):
+        auth = ""
+        if kdl is not None or proxy_kdl.is_endpoint(extract_url or ""):
+            previous = get_proxy(proxy_id)
+            if not previous:
+                raise ValueError("代理不存在")
+            if (mode or previous["mode"]) != "extract":
+                raise ValueError("快代理预设仅支持 API 提取")
+            extract_url, auth = proxy_kdl.prepare(kdl or proxy_kdl.from_link(extract_url), previous)
+        elif extract_url is None:
+            extract_url = ""
+        # 旧的签名链接可能被 requests 写进历史错误，换配置时一并清掉。
+        fields.append("extract_last_error=''")
+        fields.append("extract_auth=?")
+        values.append(auth)
         fields.append("extract_url=?")
         values.append((extract_url or "").strip())
     if extract_interval is not None:
@@ -336,7 +381,8 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
         fields.append("rotate_min_interval=?")
         values.append(int(rotate_min_interval))
     if not fields:
-        return get_proxy(proxy_id) or {}
+        current = get_proxy(proxy_id)
+        return _safe_dict(current) if current else {}
     conn = _connect()
     try:
         cur = conn.execute(
@@ -679,14 +725,9 @@ def _rotate_extract_node(account: str, info: dict,
     if (not force and row and interval > 0
             and (time.time() - float(row["rotated_at"] or 0)) < interval):
         return None
-    old_id = row["node_id"] if row else 0
-    node = _pick_node(info["id"], account, exclude_node=old_id)
-    if node is None and _should_extract(info):
-        fetch_extract_nodes(info["id"], info)
-        node = _pick_node(info["id"], account, exclude_node=old_id)
+    node = _ensure_node(account, info, rotate=True)
     if node is None:
         return None
-    _bind_node(account, info["id"], node)
     return node.get("exit_hint") or node.get("username") or f"node{node['id']}"
 
 
@@ -770,7 +811,9 @@ def probe_proxy_record(proxy_id: str, session: str | None = None) -> dict:
     if info.get("mode") == "extract":
         nodes = list_nodes(proxy_id, alive_only=True)
         if not nodes:
-            fetched = fetch_extract_nodes(proxy_id, info)
+            if not _should_extract(info):
+                return {"ok": False, "ip": "", "error": "暂无可用节点，请在节点池中检查提取配置和上次提取结果"}
+            fetched = fetch_extract_nodes(proxy_id, automatic=True)
             if not fetched.get("ok"):
                 return {"ok": False, "ip": "", "error": fetched.get("error", "节点池为空")}
             nodes = list_nodes(proxy_id, alive_only=True)
@@ -894,36 +937,52 @@ def _is_host_port(text: str) -> bool:
     return len(parts) == 2 and parts[1].strip().isdigit()
 
 
-def fetch_extract_nodes(proxy_id: str, info: dict | None = None) -> dict:
-    """调用提取接口，把新节点写进 proxy_nodes（旧节点保留，过期自然淘汰）。
+def fetch_extract_nodes(proxy_id: str, *, automatic: bool = False) -> dict:
+    """在锁内重新读取凭据与限流时间。仅显式手动提取可跳过自动间隔。"""
+    lock = _node_locks[proxy_id]
+    if not lock.acquire(blocking=False):
+        return {"ok": False, "added": 0, "error": "此代理正在分配或提取节点，请稍后刷新列表"}
+    try:
+        info = get_proxy(proxy_id)
+        if not info:
+            return {"ok": False, "added": 0, "error": "代理不存在"}
+        if info["mode"] != "extract" or not info["enabled"]:
+            return {"ok": False, "added": 0, "error": "请先启用提取型代理"}
+        if automatic and not _should_extract(info):
+            return {"ok": False, "added": 0, "error": "未配置提取接口或仍在自动提取间隔内"}
+        return _fetch_nodes(proxy_id, info)
+    finally:
+        lock.release()
 
-    注意：GenerateLink 类接口通常**按调用次数计费/配额**，所以只在
-    需要补节点、且距上次提取超过 extract_interval 时才调用。
-    """
+
+def _fetch_nodes(proxy_id: str, info: dict) -> dict:
     import requests
 
-    info = info or get_proxy(proxy_id)
-    if not info:
-        return {"ok": False, "added": 0, "error": "代理不存在"}
     url = (info.get("extract_url") or "").strip()
     if not url:
         return {"ok": False, "added": 0, "error": "该代理未配置提取链接"}
+    kdl = proxy_kdl.is_endpoint(url)
     try:
-        resp = requests.get(url, timeout=_extract_timeout())
-        resp.raise_for_status()
-        text = resp.text
-        nodes = parse_white_api(url, text)
-        if nodes is None:
-            nodes = parse_extract_lines(text)
-        if not nodes:
-            _record_extract_result(proxy_id, 0, f"提取结果为空: {text[:120]}")
-            return {"ok": False, "added": 0, "error": f"没解析出节点: {text[:120]}"}
-        added = _insert_nodes(proxy_id, nodes, info.get("protocol") or "http")
+        if kdl:
+            nodes = proxy_kdl.fetch(info, timeout=_extract_timeout(), ttl=_default_node_ttl())
+        else:
+            resp = requests.get(url, timeout=_extract_timeout())
+            resp.raise_for_status()
+            text = resp.text
+            nodes = parse_white_api(url, text)
+            if nodes is None:
+                nodes = parse_extract_lines(text)
+            if not nodes:
+                _record_extract_result(proxy_id, 0, f"提取结果为空: {text[:120]}")
+                return {"ok": False, "added": 0, "error": f"没解析出节点: {text[:120]}"}
+        added, renewed = _insert_nodes(proxy_id, nodes, info.get("protocol") or "http")
         _record_extract_result(proxy_id, added, "")
-        return {"ok": True, "added": added, "total_lines": len(nodes)}
+        return {"ok": True, "added": added, "renewed": renewed, "total_lines": len(nodes)}
     except Exception as exc:  # noqa: BLE001 - 失败原因要回报给面板
-        _record_extract_result(proxy_id, 0, str(exc)[:200])
-        return {"ok": False, "added": 0, "error": str(exc)[:200]}
+        error = ("快代理请求失败，请检查网络、SDK 和订单配置"
+                 if kdl and not isinstance(exc, proxy_kdl.KdlError) else str(exc)[:200])
+        _record_extract_result(proxy_id, 0, error)
+        return {"ok": False, "added": 0, "error": error}
 
 
 def _record_extract_result(proxy_id: str, count: int, error: str) -> None:
@@ -957,7 +1016,7 @@ def add_nodes_from_text(proxy_id: str, text: str, ttl: int | None = None) -> dic
             n["ttl"] = int(ttl)
         elif not _SESSION_TTL_RE.search(n.get("username") or ""):
             n["ttl"] = 0
-    added = _insert_nodes(proxy_id, nodes, info.get("protocol") or "http")
+    added, _ = _insert_nodes(proxy_id, nodes, info.get("protocol") or "http")
     return {"ok": True, "added": added, "parsed": len(nodes)}
 
 
@@ -967,11 +1026,11 @@ def _expiry_of(now: float, ttl) -> float:
     return 0 if ttl <= 0 else now + ttl
 
 
-def _insert_nodes(proxy_id: str, nodes: list[dict], protocol: str) -> int:
+def _insert_nodes(proxy_id: str, nodes: list[dict], protocol: str) -> tuple[int, int]:
     """写入节点，按 (proxy_id, host, port, username) 去重。"""
     conn = _connect()
     now = time.time()
-    added = 0
+    added = renewed = 0
     try:
         for n in nodes:
             exists = conn.execute(
@@ -982,10 +1041,11 @@ def _insert_nodes(proxy_id: str, nodes: list[dict], protocol: str) -> int:
             if exists:
                 # 厂商会把同一批凭据再发一次。过期的节点要顺带续期，
                 # 否则它会一直躺在表里且永远挑不中（dead 标记保持不动）。
-                conn.execute(
-                    "UPDATE proxy_nodes SET expires_at=? WHERE id=? AND dead=0",
-                    (_expiry_of(time.time(), n.get("ttl")), exists["id"]),
+                updated = conn.execute(
+                    "UPDATE proxy_nodes SET expires_at=?, password=?, protocol=? WHERE id=? AND dead=0",
+                    (_expiry_of(time.time(), n.get("ttl")), n["password"], protocol, exists["id"]),
                 )
+                renewed += updated.rowcount
                 continue
             conn.execute(
                 """INSERT INTO proxy_nodes
@@ -1000,7 +1060,7 @@ def _insert_nodes(proxy_id: str, nodes: list[dict], protocol: str) -> int:
         conn.commit()
     finally:
         conn.close()
-    return added
+    return added, renewed
 
 
 def _node_row_to_dict(row) -> dict:
@@ -1025,6 +1085,47 @@ def list_nodes(proxy_id: str | None = None, alive_only: bool = False) -> list[di
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
     finally:
         conn.close()
+
+
+def node_pool_info(proxy_id: str) -> dict | None:
+    """只读节点库存。按服务端时间与分配逻辑区分空闲、已占用、过期和废弃。"""
+    conn = _connect()
+    try:
+        record = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+        if not record or record["mode"] != "extract":
+            return None
+        info = _safe_dict(record)
+        claimed = _claimed_node_ids(conn, "")
+        rows = conn.execute(
+            "SELECT * FROM proxy_nodes WHERE proxy_id=? ORDER BY last_ok_at DESC, created_at DESC",
+            (proxy_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    now = time.time()
+    counts = {"free": 0, "assigned": 0, "expired": 0, "dead": 0}
+    nodes = []
+    for row in rows:
+        node = dict(row)
+        node.pop("password", None)
+        if node["dead"]:
+            state = "dead"
+        elif node["expires_at"] and node["expires_at"] <= now:
+            state = "expired"
+        else:
+            state = "assigned" if node["id"] in claimed else "free"
+        counts[state] += 1
+        node["state"] = state
+        nodes.append(node)
+    error = info["extract_last_error"] or ""
+    if error and not info.get("kdl"):
+        error = "上次提取失败，请检查提取配置和服务商状态"
+    return {
+        "nodes": nodes, "total": len(nodes), **counts, "alive": counts["free"] + counts["assigned"],
+        "can_extract": bool(info["extract_url"] and info["enabled"]),
+        "last_error": error, "last_at": info["extract_last_at"],
+        "batch_size": (info.get("kdl") or {}).get("num"),
+    }
 
 
 def _url_from_node(node: dict) -> str:
@@ -1105,7 +1206,12 @@ def _bind_node(account: str, proxy_id: str, node: dict) -> None:
 
 
 def _ensure_node(account: str, info: dict, rotate: bool = False) -> dict | None:
-    """给账号拿到一个可用节点；池子空了就调提取接口补，仍不行返回 None。"""
+    """同一节点池的选择、按需提取、绑定在同一把锁内完成。"""
+    with _node_locks[info["id"]]:
+        return _allocate_node(account, info, rotate)
+
+
+def _allocate_node(account: str, info: dict, rotate: bool) -> dict | None:
     conn = _connect()
     try:
         row = conn.execute(
@@ -1120,10 +1226,14 @@ def _ensure_node(account: str, info: dict, rotate: bool = False) -> dict | None:
     if cur_node and not rotate and not expired and not cur_node.get("dead"):
         return cur_node
 
-    node = _pick_node(info["id"], account, exclude_node=(cur_node or {}).get("id", 0))
-    if node is None and _should_extract(info):
-        fetch_extract_nodes(info["id"], info)
-        node = _pick_node(info["id"], account, exclude_node=(cur_node or {}).get("id", 0))
+    old_id = (cur_node or {}).get("id", 0)
+    node = _pick_node(info["id"], account, exclude_node=old_id)
+    if node is None and info.get("extract_url"):
+        fetch_extract_nodes(info["id"], automatic=True)
+        node = _pick_node(info["id"], account, exclude_node=old_id)
+        # 仅剩原节点且供应商为它续期时，普通取用可以继续用，主动换 IP 仍需不同节点。
+        if node is None and expired and not rotate:
+            node = _pick_node(info["id"], account)
     if node is None:
         return None
     _bind_node(account, info["id"], node)

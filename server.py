@@ -3472,7 +3472,7 @@ async def admin_import_accounts(body: ImportTextBody,
 @app.get("/api/admin/proxies")
 async def admin_proxies(x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    return {"proxies": list_proxies(), "default_proxy": config.PROXY or ""}
+    return {"proxies": list_proxies(), "default_proxy": config.PROXY or "", "kdl_supported": True}
 
 
 @app.post("/api/admin/proxies")
@@ -3491,6 +3491,7 @@ async def admin_proxy_create(body: ProxyCreate,
             extract_url=body.extract_url,
             extract_interval=body.extract_interval,
             nodes_text=body.nodes_text,
+            kdl=body.kdl,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -3501,7 +3502,7 @@ async def admin_proxy_create(body: ProxyCreate,
 async def admin_proxy_update(proxy_id: str, body: ProxyUpdate,
                              x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    fields = {k: v for k, v in body.model_dump().items() if v is not None}
+    fields = {k: getattr(body, k) for k in body.model_fields_set if getattr(body, k) is not None}
     try:
         updated = update_proxy(proxy_id, **fields)
     except ValueError as exc:
@@ -3567,15 +3568,10 @@ async def admin_proxy_nodes(proxy_id: str,
                             x_admin_key: str | None = Header(default=None)):
     """提取型代理的节点池概览。"""
     _admin_auth(x_admin_key)
-    nodes = proxy_store.list_nodes(proxy_id)
-    now = time.time()
-    return {
-        "nodes": nodes,
-        "total": len(nodes),
-        "alive": sum(1 for n in nodes
-                     if not n["dead"] and (not n["expires_at"] or n["expires_at"] > now)),
-        "dead": sum(1 for n in nodes if n["dead"]),
-    }
+    snapshot = await asyncio.to_thread(proxy_store.node_pool_info, proxy_id)
+    if snapshot is None:
+        raise HTTPException(404, "节点池不存在，请刷新代理列表")
+    return snapshot
 
 
 @app.post("/api/admin/proxies/{proxy_id}/nodes")

@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from dola_pool.api.validation import SUPPORTED_DURATIONS
 from dola_pool.dialogue import work_reply
 from dola_pool.identity.login.models import LoginRequest
+from dola_pool.network.proxy_kdl import KdlPreset
 
 
 class TestGenRequest(BaseModel):
@@ -103,6 +104,7 @@ class AdminUserUpdate(BaseModel):
 
 
 class ProxyCreate(BaseModel):
+    kdl: KdlPreset | None = None
     name: str
     protocol: str = "http"
     # 动态IP（mode="extract"）不填网关地址也行：出口由节点池里的节点决定
@@ -127,6 +129,7 @@ class ProxyCreate(BaseModel):
 
 
 class ProxyUpdate(BaseModel):
+    kdl: KdlPreset | None = None
     name: str | None = None
     protocol: str | None = None
     host: str | None = None

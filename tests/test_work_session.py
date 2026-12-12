@@ -717,6 +717,18 @@ def test_giving_up_says_what_was_left_in_the_composer(monkeypatch):
     assert page.enters == 3
 
 
+@pytest.mark.parametrize(("module", "message"), [
+    (None, "未安装 CloakBrowser"),
+    (SimpleNamespace(), "无法加载 CloakBrowser"),
+])
+def test_work_browser_import_errors(monkeypatch, module, message):
+    agent = load_agent(monkeypatch)
+    monkeypatch.setitem(sys.modules, "cloakbrowser", module)
+    with pytest.raises(agent.PreSubmissionParametersError, match=message) as error:
+        _run(agent._launch_cloak("acc1", "/tmp/x"))
+    assert "deploy-cloak-requirements.txt" in str(error.value)
+
+
 def test_cloak_goes_through_the_local_relay_for_socks_auth(monkeypatch):
     agent = load_agent(monkeypatch)
     seen = {}

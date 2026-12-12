@@ -1556,7 +1556,11 @@ async def _launch_cloak(account: str, profile: str, extension_paths: list[str] |
     try:
         from cloakbrowser import launch_persistent_context_async
     except ImportError as exc:
-        raise PreSubmissionParametersError("工作模式需要 CloakBrowser，当前环境没有安装") from exc
+        reason = ("工作模式未安装 CloakBrowser" if exc.name == "cloakbrowser" and isinstance(exc, ModuleNotFoundError)
+                  else "工作模式无法加载 CloakBrowser，请检查 Playwright 等依赖的兼容性")
+        raise PreSubmissionParametersError(
+            f"{reason}。请在服务的 Python 环境安装 deploy-cloak-requirements.txt 并重启服务"
+        ) from exc
     # 带密码的 socks5 浏览器连不上，要走号池的本地中转（和 patchright 路径一样）
     # 没绑定代理的号走默认代理或服务器直连；绑了但用不了的不退回直连
     try:

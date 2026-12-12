@@ -207,6 +207,51 @@ def test_accounts_get_distinct_nodes(tmp_path, monkeypatch):
     assert e1 != e2 and "#node" in e1
 
 
+def test_overlapping_requests_share_one_batch(monkeypatch):
+    import requests
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    pid = _mk_extract(extract_interval=60)["id"]
+    for account in ("one", "two"):
+        proxy_store.set_account_proxy(account, pid)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        entered.set()
+        assert release.wait(3)
+        return _FakeResp(IPDEEP_BODY)
+
+    monkeypatch.setattr(requests, "get", get)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        one = workers.submit(proxy_store.proxy_url_for, "one")
+        assert entered.wait(3)
+        two = workers.submit(proxy_store.proxy_url_for, "two")
+        try:
+            assert not proxy_store.fetch_extract_nodes(pid)["ok"]
+        finally:
+            release.set()
+        assert one.result() != two.result()
+    assert len(calls) == 1
+    summary = proxy_store.node_pool_info(pid)
+    assert summary["free"] == 1 and summary["assigned"] == 2
+
+
+def test_probe_respects_automatic_interval_and_manual_extract_renews(monkeypatch):
+    pid = _mk_extract(extract_interval=60)["id"]
+    calls = []
+    _stub_extract(monkeypatch, calls=calls)
+    proxy_store._record_extract_result(pid, 0, "failed")
+    assert not proxy_store.probe_proxy_record(pid)["ok"] and not calls
+    assert proxy_store.fetch_extract_nodes(pid)["added"] == 3
+    result = proxy_store.fetch_extract_nodes(pid)
+    assert (result["added"], result["renewed"]) == (0, 3)
+    assert len(calls) == 2
+
+
 def test_node_is_sticky_per_account(tmp_path, monkeypatch):
     pid = _mk_extract()["id"]
     _stub_extract(monkeypatch)

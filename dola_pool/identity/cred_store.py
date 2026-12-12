@@ -29,6 +29,14 @@ def _fernet() -> Fernet:
     return Fernet(_key())
 
 
+def encrypt_credentials(values: dict) -> str:
+    return _fernet().encrypt(json.dumps(values).encode()).decode("ascii")
+
+
+def decrypt_credentials(blob: str) -> dict:
+    return json.loads(_fernet().decrypt(blob.encode("ascii")))
+
+
 def _load_all() -> dict:
     if not _CREDFILE.exists():
         return {}
