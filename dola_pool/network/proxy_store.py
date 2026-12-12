@@ -1,12 +1,14 @@
 """代理池存储：代理记录 + 账号-代理映射，存 pool_usage.db。
 
-支持两种出口类型（proxies.mode）：
+支持三种出口类型（proxies.mode）：
 
 - ``static``  静态IP：一条记录 = 一个固定出口，host:port 决定出口。
 - ``dynamic`` 动态IP：隧道/旋转网关。host:port 固定，出口 IP 由 username 里的
   session 选择器决定（BrightData / Oxylabs / 快代理 / 芝麻等隧道代理都是这个形态）。
   每个号自动分配独立 sticky session，也就是独立出口 IP；session 到期或被上游风控
   时可以随时换一个 —— 换 session 即换 IP，不用换账号。
+
+- ``extract`` 节点池：通过提取链接或手动粘贴获取节点。
 
 出口身份（egress key）：
 - static  → ``scheme://host:port``（与历史行为一致）
@@ -26,6 +28,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import config
+from dola_pool.network.proxy_1024 import parse_white_api
 
 DB_PATH = Path(config.POOL_DB_PATH if hasattr(config, "POOL_DB_PATH") else "pool_usage.db")
 
@@ -909,7 +912,9 @@ def fetch_extract_nodes(proxy_id: str, info: dict | None = None) -> dict:
         resp = requests.get(url, timeout=_extract_timeout())
         resp.raise_for_status()
         text = resp.text
-        nodes = parse_extract_lines(text)
+        nodes = parse_white_api(url, text)
+        if nodes is None:
+            nodes = parse_extract_lines(text)
         if not nodes:
             _record_extract_result(proxy_id, 0, f"提取结果为空: {text[:120]}")
             return {"ok": False, "added": 0, "error": f"没解析出节点: {text[:120]}"}

@@ -11,7 +11,7 @@ function node(selector) {
 const requests = [];
 const timers = [];
 const ctx = vm.createContext({
-  console, localStorage:{getItem:()=>'',setItem(){}},
+  console, URL, URLSearchParams, localStorage:{getItem:()=>'',setItem(){}},
   document:{querySelector:node,getElementById:id=>node('#'+id),querySelectorAll:()=>[]},
   setInterval(){},clearInterval(){},setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){},
   fetch:(path,options)=>new Promise((resolve,reject)=>requests.push({path,options,resolve,reject})),
@@ -100,5 +100,32 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   assert(node('#loginStage').textContent.includes('尚未验证'));
   execute("setAddSite('dola')");
   assert.match(dialog(),/Google 邮箱/);
+  execute('openAddProxy()');
+  assert.match(dialog(),/1024Proxy 白名单/);
+  const link='https://white.1024proxy.com/white/api?region=Rand&num=1&time=10&format=1&type=txt';
+  const defaults=execute('WHITE_DEFAULTS');
+  for(const key of ['region','num','time','type'])node('#white_'+key).value=defaults[key];
+  node('#f_ppreset').value='1024proxy';
+  node('#f_pprotocol').value='http';
+  node('#white_interval').value='60';
+  node('#whiteProxy').querySelectorAll=()=>[];
+  execute('onProxyPresetChange()');
+  assert.equal(node('#white_link').textContent,link);
+  assert.equal(node('#customProxy').hidden,true);
+  assert.equal(execute(`whitePresetParams("${link}&token=extra")`),null);
+  assert.equal(execute(`whitePresetParams("${link.replace('time=10','time=121')}")`),null);
+  assert.equal(execute(`whitePresetParams("${link.replace('num=1','num=0')}")`),null);
+  assert.equal(requests.length,11);
+  execute('loadProxies=()=>{}');
+  const saving=execute("submitProxy('')");
+  assert.deepStrictEqual(JSON.parse(requests[11].options.body),{
+    name:'1024Proxy',protocol:'http',remark:'',mode:'extract',extract_url:link,extract_interval:60,
+  });
+  reply(11,{});await saving;
+  node('#white_type').value='json';
+  node('#white_time').value='30';
+  const edited=execute('whitePresetParams(whitePresetUrl())');
+  assert.equal(edited.type,'json');
+  assert.equal(edited.time,'30');
   console.log('local controls, pending GET deduplication, immediate dialogs, input preservation, stale response and retry: passed');
 })().catch(e=>{console.error(e);process.exit(1)});

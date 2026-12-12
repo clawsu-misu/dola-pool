@@ -66,6 +66,56 @@ def _stub_extract(monkeypatch, body=IPDEEP_BODY, calls=None, batches=False):
 
 # ===== 解析 =====
 
+WHITE_LINK = "https://white.1024proxy.com/white/api?region=Rand&num=1&time=10&format=1&type=txt"
+
+
+@pytest.mark.parametrize(("link", "body", "seconds"), [
+    (WHITE_LINK, "192.0.2.1:8080\n", 600),
+    (WHITE_LINK.replace("time=10", "time=120").replace("txt", "json"),
+     '[{"host":"192.0.2.1","port":"8080"}]', 7200),
+])
+def test_1024proxy_white_api(monkeypatch, link, body, seconds):
+    calls = []
+    _stub_extract(monkeypatch, body, calls)
+    monkeypatch.setenv("DOLA_EXTRACT_NODE_TTL", "42")
+    pid = proxy_store.create_proxy("1024Proxy", "http", "", 0, mode="extract",
+                                   extract_url=link, extract_interval=60)["id"]
+    assert calls == []
+    proxy_store.set_account_proxy("account", pid)
+    assert proxy_store.proxy_url_for("account") == "http://192.0.2.1:8080"
+    assert proxy_store.proxy_url_for("account") == "http://192.0.2.1:8080"
+    assert calls == [link]
+    node, = proxy_store.list_nodes(pid)
+    assert node["expires_at"] - node["created_at"] == seconds
+
+
+def test_1024proxy_batch_skips_bad_rows(monkeypatch):
+    pid = _mk_extract(url=WHITE_LINK.replace("num=1", "num=3").replace("txt", "json"))["id"]
+    _stub_extract(monkeypatch, '[{"host":"192.0.2.1","port":8080},'
+                               '{"host":"192.0.2.2","port":70000},'
+                               '{"host":"192.0.2.3","port":"3128"}]')
+    assert proxy_store.fetch_extract_nodes(pid)["added"] == 2
+    assert {n["port"] for n in proxy_store.list_nodes(pid)} == {8080, 3128}
+
+
+@pytest.mark.parametrize("body", ["error:403", '{"code":403,"msg":"IP not in whitelist"}', "[]"])
+def test_1024proxy_error_is_not_a_node(monkeypatch, body):
+    pid = _mk_extract(url=WHITE_LINK)["id"]
+    _stub_extract(monkeypatch, body)
+    result = proxy_store.fetch_extract_nodes(pid)
+    assert not result["ok"] and "白名单" in result["error"]
+    assert not proxy_store.list_nodes(pid)
+
+
+def test_other_extract_urls_ignore_time(monkeypatch):
+    monkeypatch.setenv("DOLA_EXTRACT_NODE_TTL", "42")
+    pid = _mk_extract(url=WHITE_LINK.replace(".com/", ".com.example.org/"))["id"]
+    _stub_extract(monkeypatch, "192.0.2.1:8080")
+    assert proxy_store.fetch_extract_nodes(pid)["ok"]
+    node, = proxy_store.list_nodes(pid)
+    assert node["expires_at"] - node["created_at"] == 42
+
+
 def test_parse_ipdeep_line():
     nodes = proxy_store.parse_extract_lines(IPDEEP_BODY)
     assert len(nodes) == 3

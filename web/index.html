@@ -682,6 +682,14 @@ input[type=checkbox]:active{transform:scale(.88)}
 .dialog .label-row a{font-weight:400;font-size:12.5px}
 .dialog input{width:100%;padding:0 12px;font-size:14px;height:36px}
 .dialog input[type=radio],.dialog input[type=checkbox]{width:auto;padding:0;flex:none;margin:0;height:auto}
+.dialog .box:has(#f_ppreset){width:500px}
+.dialog .box:has(#f_ppreset) label{margin-top:10px}
+.dialog .box:has(#f_ppreset) .ptabs{margin-bottom:4px}
+.proxy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
+.proxy-grid select{width:100%;height:36px;padding:0 10px;font-size:14px}
+.white-sticky{font-size:13px;line-height:18px;padding:9px 0;color:var(--muted)}
+#white_link{display:block;padding:10px 12px;margin-bottom:8px;border-radius:8px;background:var(--raised);font:12px/1.5 var(--mono);overflow-wrap:anywhere;user-select:all}
+#whiteProxy .tiny{line-height:1.6}
 .proxy-password{display:flex;align-items:center;gap:6px}
 .proxy-password input{min-width:0;flex:1}
 .proxy-password .btn{flex:none}
@@ -3835,7 +3843,7 @@ async function loadProxies(){
     shown.map(p=>[
       selBox('proxies',p.id,false),
       noTr(p.name),
-      p.mode==='extract'?(p.extract_url?'<span class="badge b-blue">提取链接</span>'
+      p.mode==='extract'?(p.extract_url?`<span class="badge b-blue">${whitePresetParams(p.extract_url)?'1024Proxy':'提取链接'}</span>`
                                         :'<span class="badge b-blue">粘贴节点</span>')
         :p.is_dynamic?'<span class="badge b-blue">隧道</span>':'<span class="tiny">静态</span>',
       esc(p.protocol),
@@ -4006,17 +4014,90 @@ async function batchProbeIps(kind){
   }
 }
 
+const WHITE_API_1024='https://white.1024proxy.com/white/api';
+const WHITE_DEFAULTS={region:'Rand',num:'1',time:'10',format:'1',type:'txt'};
+
+function whitePresetParams(link){
+  if(!link)return null;
+  let url;
+  try{url=new URL(link);}catch{return null;}
+  const params=url.searchParams;
+  // 只接管能完整回填的链接。带额外参数或其他分隔符的链接保留在自定义表单。
+  if(url.origin+url.pathname!==WHITE_API_1024||url.username||url.password||url.hash||
+     [...params].length!==Object.keys(WHITE_DEFAULTS).length||
+     !Object.keys(WHITE_DEFAULTS).every(k=>params.has(k)))return null;
+  const values=Object.fromEntries(params);
+  if(!/^[a-zA-Z0-9_-]+$/.test(values.region)||!/^[1-9]\d*$/.test(values.num)||
+     !/^[1-9]\d*$/.test(values.time)||Number(values.time)>120||
+     values.format!=='1'||!['txt','json'].includes(values.type))return null;
+  return values;
+}
+function whitePresetUrl(){
+  const params=new URLSearchParams(WHITE_DEFAULTS);
+  for(const key of ['region','num','time','type'])params.set(key,q('#white_'+key).value.trim());
+  return WHITE_API_1024+'?'+params;
+}
+function previewWhiteProxy(){
+  q('#white_link').textContent=whitePresetUrl();
+}
+function onProxyPresetChange(){
+  const white=q('#f_ppreset').value==='1024proxy';
+  q('#customProxy').hidden=white;
+  q('#whiteProxy').hidden=!white;
+  const name=q('#f_pname');
+  if(white){
+    if(!name.value.trim()){
+      let suggested='1024Proxy';
+      for(let i=2;proxyCache.some(p=>p.name===suggested);i++)suggested='1024Proxy '+i;
+      name.value=name.dataset.suggested=suggested;
+    }
+    previewWhiteProxy();
+  }else if(name.value===name.dataset.suggested){
+    name.value='';
+  }
+}
+function whiteProxyFields(values,interval){
+  const v=values||WHITE_DEFAULTS;
+  return `<div id="whiteProxy" hidden oninput="previewWhiteProxy()">
+    <div class="proxy-grid">
+      <div><label for="white_region">国家 / 地区</label>
+        <input id="white_region" value="${esc(v.region)}" required pattern="[a-zA-Z0-9_\\-]+" title="填写 Rand 或供应商的地区代码" placeholder="Rand"></div>
+      <div><label for="white_num">每次提取数量</label>
+        <input id="white_num" type="number" min="1" required value="${esc(v.num)}"></div>
+      <div><label for="white_time">会话时长（1–120 分钟）</label>
+        <input id="white_time" type="number" min="1" max="120" required value="${esc(v.time)}"></div>
+      <div><label for="white_type">返回格式</label>
+        <select id="white_type"><option value="txt">TXT</option><option value="json" ${v.type==='json'?'selected':''}>JSON</option></select></div>
+      <div><label for="white_interval">自动提取间隔（秒）</label>
+        <input id="white_interval" type="number" min="0" required value="${interval}"></div>
+      <div><label>会话类型</label><div class="white-sticky">Sticky IP · 固定出口</div></div>
+    </div>
+    <label for="white_link">提取链接预览</label>
+    <output id="white_link"></output>
+    <div class="tiny">Rand 表示随机地区。请先在 1024Proxy 白名单中添加<b>服务器的公网出口 IP</b>。保存只记录配置，提取时可能消耗额度。</div>
+  </div>`;
+}
+
 function proxyDialog(p){
   const isEdit=!!p;
   const oldPw=p&&p.has_password?'（原密码已保存，留空保持不变）':'';
   // 隧道型（旧的 dynamic）在面板上归到「动态IP + 隧道」这一档
   const mode=p?((p.mode==='dynamic')?'extract':(p.mode||'static')):'static';
   const kind=proxyKindOf(p);
+  const white=kind==='url'&&whitePresetParams(p.extract_url);
   // 提取链接 / 粘贴节点 两种动态方式不需要网关地址，直接把 IP、端口那一行收起来
   const showGw=(mode!=='extract'||kind==='tunnel');
   showDlg(`<h2>${isEdit?'编辑代理':'添加代理'}</h2>${isEdit?'':proxyAddTabs('std')}
+    <div class="proxy-grid">
+    <div><label for="f_ppreset">配置预设</label><select id="f_ppreset" onchange="onProxyPresetChange()">
+      <option value="custom">自定义</option>
+      <option value="1024proxy" ${white?'selected':''}>1024Proxy 白名单</option>
+    </select></div>
+    <div><label for="f_pprotocol">代理协议</label><select id="f_pprotocol">${proxyProtocolOptions(p?p.protocol:'http')}</select></div>
+    </div>
     <label>名称</label><input id="f_pname" value="${p?esc(p.name):''}" placeholder="例如：日本主代理">
-    <label>协议</label><select id="f_pprotocol" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${proxyProtocolOptions(p?p.protocol:'http')}</select>
+    ${whiteProxyFields(white,white?p.extract_interval:60)}
+    <div id="customProxy">
     <label>出口类型</label><select id="f_pmode" onchange="onProxyModeChange()" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${proxyModeOptions(mode)}</select>
     <div id="dynBox" style="display:${mode==='extract'?'block':'none'};border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0">
       <div class="tiny" style="margin-bottom:6px">动态IP：不用填 IP、端口，出口由节点池里的节点决定（<b>一个节点只给一个号用</b>）。</div>
@@ -4047,9 +4128,11 @@ function proxyDialog(p){
       <label>用户名（可选）</label><input id="f_puser" value="${p?esc(p.username||''):''}">
       <label for="f_ppass">密码（可选）</label><div class="proxy-password"><input id="f_ppass" type="password" autocomplete="new-password" data-dirty="0" data-loaded="0" oninput="this.dataset.dirty='1'" placeholder="${oldPw}"><button type="button" class="btn" id="proxyPasswordToggle" aria-controls="f_ppass" aria-pressed="false" onclick="toggleProxyPassword('${p?p.id:''}',${!!(p&&p.has_password)},this)">显示</button></div>
     </div>
+    </div>
     <label>备注</label><input id="f_premark" value="${p?esc(p.remark||''):''}">
     <div class="row"><button class="btn" onclick="hide('dlg')">取消</button>
       <button class="btn btn-p" onclick="submitProxy('${p?p.id:''}')">${isEdit?'保存':'添加'}</button></div>`);
+  onProxyPresetChange();
 }
 function openAddProxy(){proxyDialog(null);}
 function proxyAddTabs(on){
@@ -4218,6 +4301,15 @@ async function submitProxy(id){
   const body={name:q('#f_pname').value.trim(),protocol:q('#f_pprotocol').value,
     remark:q('#f_premark').value.trim()};
   if(!body.name)return alert('请填写名称');
+  if(q('#f_ppreset').value==='1024proxy'){
+    for(const field of q('#whiteProxy').querySelectorAll('input')){
+      if(!field.reportValidity())return;
+    }
+    const link=whitePresetUrl();
+    if(!whitePresetParams(link))return alert('请检查地区代码、提取数量和会话时长，数字请使用正整数');
+    return saveProxy(id,{...body,mode:'extract',extract_url:link,
+      extract_interval:Number(q('#white_interval').value)});
+  }
   if(mode==='static'||kind==='tunnel'){
     body.mode=mode==='static'?'static':'dynamic';
     body.host=q('#f_phost').value.trim();
@@ -4246,6 +4338,9 @@ async function submitProxy(id){
   const pw=q('#f_ppass')?q('#f_ppass').value:'';
   if(!id){body.password=pw;}
   else if(pw&&q('#f_ppass').dataset.dirty==='1'){body.password=pw;}
+  return saveProxy(id,body,kind==='paste'?nodes:'');
+}
+async function saveProxy(id,body,nodes=''){
   try{
     if(id){
       await api('/api/admin/proxies/'+encodeURIComponent(id),{method:'PATCH',body});
